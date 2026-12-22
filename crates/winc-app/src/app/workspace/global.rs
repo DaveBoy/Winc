@@ -503,6 +503,21 @@ impl App {
         self.show_global_search(replace, seed);
     }
 
+    /// 打开侧栏的搜索面板并清空查询；用于「在文件中查找」（`⇧⌘F` / `Ctrl+Shift+F`）。
+    ///
+    /// 搜索选项和文件过滤条件保持不变。清空后不执行搜索，也不保留上一次的结果。
+    pub(in crate::app) fn open_global_search_empty(&mut self, replace: bool) {
+        let g = &mut self.panels.global;
+        g.engine.clear();
+        g.query.remember();
+        g.query.set_text("");
+        g.rebuild_rows();
+        g.selected = None;
+        g.scroll = 0.0;
+        g.due = None;
+        self.show_global_search(replace, None);
+    }
+
     /// 同 [`Self::open_global_search`]，查找内容换成 `seed`；为 `None` 时沿用上一次的查询并全选。
     ///
     /// 点击侧栏的搜索按钮时不预填：只是切到这一页。
@@ -685,6 +700,7 @@ impl App {
     /// 处理搜索面板上按钮 `button` 的点击。
     pub(in crate::app) fn press_panel_button(&mut self, button: PanelButton) {
         let g = &mut self.panels.global;
+        let mut options_changed = false;
 
         match button {
             PanelButton::OpenFolder => self.pick_search_folder(),
@@ -720,14 +736,17 @@ impl App {
             PanelButton::History => self.open_search_history(true),
             PanelButton::Case => {
                 g.case_sensitive = !g.case_sensitive;
+                options_changed = true;
                 self.global_changed(true);
             }
             PanelButton::Word => {
                 g.whole_word = !g.whole_word;
+                options_changed = true;
                 self.global_changed(true);
             }
             PanelButton::Regex => {
                 g.regex = !g.regex;
+                options_changed = true;
                 self.global_changed(true);
             }
             PanelButton::Ignored => {
@@ -752,6 +771,13 @@ impl App {
             PanelButton::ReplaceAll => self.ask_replace_all(),
         }
 
+        if options_changed {
+            self.save_search_options(winc_config::SearchOptions {
+                case_sensitive: self.panels.global.case_sensitive,
+                whole_word: self.panels.global.whole_word,
+                regex: self.panels.global.regex,
+            });
+        }
         self.clamp_results_scroll();
         self.reset_blink();
         self.request_redraw();

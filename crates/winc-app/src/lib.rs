@@ -448,6 +448,7 @@ pub fn run() {
     app.editor.diff_collapse = app.config.diff_collapse_unchanged != Some(false);
     app.editor.diff_indent_heuristic = app.config.diff_indent_heuristic != Some(false);
     app.state = state;
+    app.apply_search_options();
     app.vim_restore_history();
     if restored_folder {
         app.restore_launch_group();

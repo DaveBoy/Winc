@@ -1316,6 +1316,7 @@ impl Winc {
         app.state = (template.state_path.as_deref())
             .map(State::load_from)
             .unwrap_or_default();
+        app.apply_search_options();
         app.vim_restore_history();
         app.git.commit.set_flat(!app.git_commit_tree_on());
         let sort = crate::app::CommitSort::from_key(&app.state.commit_sort);

@@ -384,3 +384,26 @@ fn registry_rename_preserves_origin_but_transfer_does_not() {
     a.registry.as_mut().unwrap().identity = Some((10, 21));
     assert!(!a.same_origin(&old));
 }
+
+#[test]
+fn search_options_round_trip_and_tolerate_bad_values() {
+    let state = State {
+        search_options: SearchOptions {
+            case_sensitive: true,
+            whole_word: false,
+            regex: true,
+        },
+        ..State::default()
+    };
+    let parsed = State::parse(&state.to_json());
+    assert_eq!(parsed.search_options, state.search_options);
+
+    let absent = State::parse("{}");
+    assert_eq!(absent.search_options, SearchOptions::default());
+
+    let partial =
+        State::parse(r#"{"searchOptions":{"regex":true,"caseSensitive":"yes","wholeWord":null}}"#);
+    assert!(partial.search_options.regex);
+    assert!(!partial.search_options.case_sensitive);
+    assert!(!partial.search_options.whole_word);
+}

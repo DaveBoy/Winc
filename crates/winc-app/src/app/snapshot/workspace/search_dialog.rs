@@ -297,3 +297,110 @@ fn open_files_scope_refreshes_on_reopen_only_when_documents_change() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// 「在文件中查找」每次打开都清空查询，即使编辑器里有选区、搜索框里还有上一次的查询；
+/// 搜索选项仍保留，并写入状态供下次启动恢复。
+#[test]
+fn find_in_files_opens_empty_and_keeps_search_options() {
+    use winc_keymap::Action;
+    use winc_layout::PanelButton;
+
+    let dir = search_folder("search-dialog-find-in-files-empty");
+    let mut app = app_with(&dir, false);
+    app.open_path(&dir.join("src/main.rs"));
+    paint(&mut app);
+
+    app.open_search_dialog();
+    app.search_dialog.query.set_text("config");
+    app.toggle_search_dialog_option(PanelButton::Case);
+    app.toggle_search_dialog_option(PanelButton::Word);
+    app.toggle_search_dialog_option(PanelButton::Regex);
+    app.search_dialog.engine.wait();
+    app.poll_search_dialog(Instant::now());
+    assert!(!app.search_dialog.hits.is_empty());
+    app.close_search_dialog();
+    assert_eq!(
+        app.state.search_options,
+        winc_config::SearchOptions {
+            case_sensitive: true,
+            whole_word: true,
+            regex: true,
+        }
+    );
+
+    // 即使编辑器里有选区，也不会成为下一次查找的内容。
+    app.editor.active_mut().unwrap().selection = winc_core::Selection::new(3, 7);
+    assert!(app.run_action(Action::FindInFiles));
+    assert!(app.search_dialog.open);
+    assert!(app.search_dialog.query.text().is_empty());
+    assert!(app.search_dialog.hits.is_empty());
+    assert!(app.search_dialog.case_sensitive);
+    assert!(app.search_dialog.whole_word);
+    assert!(app.search_dialog.regex);
+
+    // 关掉再打开同样为空，选项仍在。
+    app.close_search_dialog();
+    app.editor.active_mut().unwrap().selection = winc_core::Selection::new(0, 2);
+    assert!(app.run_action(Action::FindInFiles));
+    assert!(app.search_dialog.query.text().is_empty());
+    assert!(app.search_dialog.case_sensitive);
+    assert!(app.search_dialog.whole_word);
+    assert!(app.search_dialog.regex);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 侧栏模式下的「在文件中查找」同样清空查询，但「在文件中替换」沿用当前查询。
+#[test]
+fn sidebar_find_in_files_opens_empty_but_replace_keeps_query() {
+    use winc_config::SearchStyle;
+    use winc_keymap::Action;
+    let dir = search_folder("search-sidebar-find-in-files-empty");
+    let mut app = app_with(&dir, false);
+    app.config.find_in_files = Some(SearchStyle::Sidebar);
+    paint(&mut app);
+
+    app.open_global_search(false);
+    app.save_search_options(winc_config::SearchOptions {
+        case_sensitive: true,
+        whole_word: true,
+        regex: true,
+    });
+    app.panels.global.query.set_text("config");
+    app.run_global_search();
+    finish_search(&mut app);
+    app.panels.global.rebuild_rows();
+    assert!(!app.panels.global.rows().is_empty());
+    assert!(app.state.search_options.regex);
+
+    assert!(app.run_action(Action::FindInFiles));
+    assert!(app.panels.global.query.text().is_empty());
+    assert!(app.panels.global.rows().is_empty());
+    assert!(app.panels.global.case_sensitive);
+    assert!(app.panels.global.whole_word);
+    assert!(app.panels.global.regex);
+
+    app.panels.global.query.set_text("keep");
+    assert!(app.run_action(Action::ReplaceInFiles));
+    assert_eq!(app.panels.global.query.text(), "keep");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 状态文件里的搜索选项在启动时应用到侧栏搜索和搜索对话框。
+#[test]
+fn saved_search_options_apply_to_both_search_views() {
+    let mut app = blank_app(false);
+    app.state.search_options = winc_config::SearchOptions {
+        case_sensitive: true,
+        whole_word: true,
+        regex: true,
+    };
+    app.apply_search_options();
+    assert!(app.panels.global.case_sensitive);
+    assert!(app.panels.global.whole_word);
+    assert!(app.panels.global.regex);
+    assert!(app.search_dialog.case_sensitive);
+    assert!(app.search_dialog.whole_word);
+    assert!(app.search_dialog.regex);
+}

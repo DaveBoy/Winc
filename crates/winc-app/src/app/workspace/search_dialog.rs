@@ -147,7 +147,10 @@ pub(crate) struct DialogParts {
     pub preview: Rect,
 }
 
-/// 在文件中查找的对话框的状态；关闭后保留，下次打开沿用位置、大小、查询、选项和结果。
+/// 在文件中查找的对话框的状态；关闭后保留，下次打开沿用位置、大小、选项和结果。
+///
+/// 「在文件中查找」的快捷键每次打开都清空查询，见 [`App::open_find_in_files`]；从其他入口
+/// 打开时仍可沿用上次的查询。
 #[derive(Default)]
 pub struct SearchDialog {
     pub(crate) open: bool,
@@ -315,6 +318,53 @@ impl SearchDialog {
 }
 
 impl App {
+    /// 打开「在文件中查找」：按设置使用对话框或侧栏，查询始终为空。
+    ///
+    /// 搜索选项和文件过滤条件保持不变。对话框没有可用工作区时与侧栏一样在打开的文件中搜索。
+    pub(in crate::app) fn open_find_in_files(&mut self) {
+        if self.search_style() == winc_config::SearchStyle::Dialog
+            && self.editor.workspace.is_some()
+        {
+            self.open_search_dialog_empty();
+        } else {
+            self.open_global_search_empty(false);
+        }
+    }
+
+    /// 打开搜索对话框并清空查询；用于「在文件中查找」。
+    fn open_search_dialog_empty(&mut self) {
+        let previous = self.search_dialog.query.text().to_owned();
+        if !previous.is_empty() {
+            self.search_dialog.query.remember();
+            self.record_search_history(&previous);
+        }
+        self.search_dialog.query.set_text("");
+        self.open_search_dialog_core(None, false);
+        self.search_dialog_changed(true);
+    }
+
+    /// 把已保存的搜索选项应用到侧栏搜索和搜索对话框。
+    pub(crate) fn apply_search_options(&mut self) {
+        let options = self.state.search_options;
+        self.panels.global.case_sensitive = options.case_sensitive;
+        self.panels.global.whole_word = options.whole_word;
+        self.panels.global.regex = options.regex;
+        self.search_dialog.case_sensitive = options.case_sensitive;
+        self.search_dialog.whole_word = options.whole_word;
+        self.search_dialog.regex = options.regex;
+    }
+
+    /// 保存搜索选项，并同步侧栏搜索和搜索对话框。
+    pub(in crate::app) fn save_search_options(&mut self, options: winc_config::SearchOptions) {
+        self.panels.global.case_sensitive = options.case_sensitive;
+        self.panels.global.whole_word = options.whole_word;
+        self.panels.global.regex = options.regex;
+        self.search_dialog.case_sensitive = options.case_sensitive;
+        self.search_dialog.whole_word = options.whole_word;
+        self.search_dialog.regex = options.regex;
+        self.update_state(move |state| state.search_options = options);
+    }
+
     /// 「在文件中查找」打开在哪里：设置中没写时按键位方案，`idea`、`eclipse` 为对话框（Eclipse 的
     /// 「搜索」同样是对话框）。
     pub(crate) fn search_style(&self) -> winc_config::SearchStyle {
@@ -888,6 +938,12 @@ impl App {
             PanelButton::Regex => d.regex ^= true,
             _ => return,
         }
+        let options = winc_config::SearchOptions {
+            case_sensitive: d.case_sensitive,
+            whole_word: d.whole_word,
+            regex: d.regex,
+        };
+        self.save_search_options(options);
         self.search_dialog_changed(true);
     }
 

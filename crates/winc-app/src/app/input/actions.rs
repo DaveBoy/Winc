@@ -531,10 +531,7 @@ impl App {
                 }
                 self.press_search_button(SearchButton::Filter);
             }
-            FindInFiles if self.search_style() == winc_config::SearchStyle::Dialog => {
-                self.open_search_dialog()
-            }
-            FindInFiles => self.open_global_search(false),
+            FindInFiles => self.open_find_in_files(),
             OpenSearchDialog if self.focus.in_panel() => self.open_search_dialog_from_panel(),
             OpenSearchDialog => self.open_search_dialog(),
             ReplaceInFiles => self.open_global_search(true),

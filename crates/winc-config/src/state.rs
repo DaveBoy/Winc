@@ -98,6 +98,17 @@ impl LspState {
     }
 }
 
+/// 在文件中查找的搜索选项；侧栏搜索和搜索对话框共用，下次启动沿用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SearchOptions {
+    /// 区分大小写。
+    pub case_sensitive: bool,
+    /// 全字匹配。
+    pub whole_word: bool,
+    /// 按正则表达式搜索。
+    pub regex: bool,
+}
+
 /// 由程序维护的运行状态：最近目录、各目录的现场和项目工具选择。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct State {
@@ -148,6 +159,8 @@ pub struct State {
     ///
     /// `false`（默认）时平铺，每个文件一行。所有窗口共用，下次启动沿用。
     pub search_tree: bool,
+    /// 在文件中查找的搜索选项。所有窗口共用，下次启动沿用。
+    pub search_options: SearchOptions,
     /// Git 日志列表右边显示的列（`author`、`date`、`hash`）；`None`（没有选过）时显示作者和
     /// 日期。所有窗口共用，下次启动沿用。
     pub log_columns: Option<Vec<String>>,
@@ -609,6 +622,24 @@ impl State {
         state.log_files_tree = root.get("logFilesTree").and_then(Json::as_bool);
         state.diff_files_tree = root.get("diffFilesTree").and_then(Json::as_bool);
         state.search_tree = (root.get("searchTree").and_then(Json::as_bool)).unwrap_or(false);
+        state.search_options = root
+            .get("searchOptions")
+            .and_then(Json::as_object)
+            .map(|options| SearchOptions {
+                case_sensitive: options
+                    .get("caseSensitive")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false),
+                whole_word: options
+                    .get("wholeWord")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false),
+                regex: options
+                    .get("regex")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false),
+            })
+            .unwrap_or_default();
         state.log_columns = (root.get("logColumns").and_then(Json::as_array)).map(|columns| {
             let names = columns.iter().filter_map(Json::as_str);
             names.map(str::to_owned).collect()
@@ -853,6 +884,19 @@ impl State {
         }
         if self.search_tree {
             fields.push(("searchTree", Json::Bool(true)));
+        }
+        if self.search_options != SearchOptions::default() {
+            fields.push((
+                "searchOptions",
+                Json::object([
+                    (
+                        "caseSensitive",
+                        Json::Bool(self.search_options.case_sensitive),
+                    ),
+                    ("wholeWord", Json::Bool(self.search_options.whole_word)),
+                    ("regex", Json::Bool(self.search_options.regex)),
+                ]),
+            ));
         }
         if let Some(columns) = &self.log_columns {
             let names = columns.iter().map(|c| Json::String(c.clone()));
