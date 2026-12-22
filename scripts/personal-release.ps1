@@ -183,7 +183,10 @@ $commit = (git rev-parse HEAD).Trim()
 
 Write-Host "`n[4/5] 创建并推送标签 $Tag" -ForegroundColor Cyan
 Write-Host "版本：$version，个人构建序号：$build"
-Invoke-Git tag -a $Tag -m "Personal build $version build $build"
+& git tag -a $Tag -m "Personal build $version build $build"
+if ($LASTEXITCODE -ne 0) {
+    throw "创建标签 $Tag 失败"
+}
 Invoke-Git push origin "refs/tags/$Tag"
 
 if ($NoWait) {
