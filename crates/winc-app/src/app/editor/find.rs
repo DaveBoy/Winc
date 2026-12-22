@@ -83,6 +83,55 @@ impl App {
             .flatten()
     }
 
+    /// 返回「在文件中查找」快捷键可传入的已选文字；没有非空文本选区时不传值。
+    ///
+    /// 与 [`Self::files_search_seed`] 不同，这里不使用光标下的词。焦点在编辑区或其查找条时，
+    /// 可读取普通文本、差异侧和 Markdown 预览中的真实选区；表格当前单元格不视为文本选区。
+    pub(in crate::app) fn files_search_selection_seed(&self) -> Option<String> {
+        if !matches!(self.focus, Focus::Editor | Focus::Search | Focus::Replace)
+            || self.table_find_subject()
+        {
+            return None;
+        }
+
+        if self.markdown_focused() {
+            let text = self.markdown_selected_text()?;
+            return (text.chars().count() < 200 && !text.contains(['\n', '\r'])).then_some(text);
+        }
+
+        let active = self.editor.active()?;
+        if let Some(view) = self.active_diff_view() {
+            if let Some(read) = view.read_selection {
+                let selection = Selection::new(read.range.0, read.range.1);
+                if selection.is_empty() {
+                    return None;
+                }
+                let text = &view.side(read.side).text;
+                return usable_seed((selection.from(), selection.to()), selection, |from, to| {
+                    Some(text.slice(from..to).to_string())
+                });
+            }
+            if let Some(source) = self.diff_editing_doc(view) {
+                let selection = source.selection;
+                if selection.is_empty() {
+                    return None;
+                }
+                return usable_seed((selection.from(), selection.to()), selection, |from, to| {
+                    source.text_range(from, to)
+                });
+            }
+            return None;
+        }
+
+        let selection = active.selection;
+        if selection.is_empty() {
+            return None;
+        }
+        usable_seed((selection.from(), selection.to()), selection, |from, to| {
+            active.text_range(from, to)
+        })
+    }
+
     /// 返回打开查找时预填的内容：选区的文字，没有选区时取光标所在的词；不适合预填时返回 `None`。
     ///
     /// 选区只在单行、少于 200 个字符时采用；没有选区时，词必须只由字母、数字和下划线组成。

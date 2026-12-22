@@ -298,10 +298,10 @@ fn open_files_scope_refreshes_on_reopen_only_when_documents_change() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// 「在文件中查找」每次打开都清空查询，即使编辑器里有选区、搜索框里还有上一次的查询；
-/// 搜索选项仍保留，并写入状态供下次启动恢复。
+/// 「在文件中查找」只采用合适的非空文字选区，无选区时清空查询；搜索选项仍保留，
+/// 并写入状态供下次启动恢复。
 #[test]
-fn find_in_files_opens_empty_and_keeps_search_options() {
+fn find_in_files_uses_only_selected_text_and_keeps_search_options() {
     use winc_keymap::Action;
     use winc_layout::PanelButton;
 
@@ -328,21 +328,21 @@ fn find_in_files_opens_empty_and_keeps_search_options() {
         }
     );
 
-    // 即使编辑器里有选区，也不会成为下一次查找的内容。
+    // 有合适的文字选区时，将选中文字作为查询。
     app.editor.active_mut().unwrap().selection = winc_core::Selection::new(3, 7);
     assert!(app.run_action(Action::FindInFiles));
     assert!(app.search_dialog.open);
-    assert!(app.search_dialog.query.text().is_empty());
-    assert!(app.search_dialog.hits.is_empty());
+    assert_eq!(app.search_dialog.query.text(), "main");
     assert!(app.search_dialog.case_sensitive);
     assert!(app.search_dialog.whole_word);
     assert!(app.search_dialog.regex);
 
-    // 关掉再打开同样为空，选项仍在。
+    // 没有选区时不代入光标下的词，也不沿用上一次查询；选项仍在。
     app.close_search_dialog();
-    app.editor.active_mut().unwrap().selection = winc_core::Selection::new(0, 2);
+    app.editor.active_mut().unwrap().selection = winc_core::Selection::point(0);
     assert!(app.run_action(Action::FindInFiles));
     assert!(app.search_dialog.query.text().is_empty());
+    assert!(app.search_dialog.hits.is_empty());
     assert!(app.search_dialog.case_sensitive);
     assert!(app.search_dialog.whole_word);
     assert!(app.search_dialog.regex);
@@ -350,14 +350,15 @@ fn find_in_files_opens_empty_and_keeps_search_options() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// 侧栏模式下的「在文件中查找」同样清空查询，但「在文件中替换」沿用当前查询。
+/// 侧栏模式下的「在文件中查找」仅采用文字选区；无选区时清空，替换仍沿用当前查询。
 #[test]
-fn sidebar_find_in_files_opens_empty_but_replace_keeps_query() {
+fn sidebar_find_in_files_uses_selection_or_clears_but_replace_keeps_query() {
     use winc_config::SearchStyle;
     use winc_keymap::Action;
     let dir = search_folder("search-sidebar-find-in-files-empty");
     let mut app = app_with(&dir, false);
     app.config.find_in_files = Some(SearchStyle::Sidebar);
+    app.open_path(&dir.join("src/main.rs"));
     paint(&mut app);
 
     app.open_global_search(false);
@@ -373,6 +374,17 @@ fn sidebar_find_in_files_opens_empty_but_replace_keeps_query() {
     assert!(!app.panels.global.rows().is_empty());
     assert!(app.state.search_options.regex);
 
+    app.set_focus(Focus::Editor);
+    app.editor.active_mut().unwrap().selection = winc_core::Selection::new(3, 7);
+    assert!(app.run_action(Action::FindInFiles));
+    assert_eq!(app.panels.global.query.text(), "main");
+    assert!(app.panels.global.case_sensitive);
+    assert!(app.panels.global.whole_word);
+    assert!(app.panels.global.regex);
+
+    app.panels.global.query.set_text("stale query");
+    app.editor.active_mut().unwrap().selection = winc_core::Selection::point(0);
+    app.set_focus(Focus::Editor);
     assert!(app.run_action(Action::FindInFiles));
     assert!(app.panels.global.query.text().is_empty());
     assert!(app.panels.global.rows().is_empty());

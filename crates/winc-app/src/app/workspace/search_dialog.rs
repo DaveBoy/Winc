@@ -149,8 +149,8 @@ pub(crate) struct DialogParts {
 
 /// 在文件中查找的对话框的状态；关闭后保留，下次打开沿用位置、大小、选项和结果。
 ///
-/// 「在文件中查找」的快捷键每次打开都清空查询，见 [`App::open_find_in_files`]；从其他入口
-/// 打开时仍可沿用上次的查询。
+/// 「在文件中查找」的快捷键只采用合适的非空选区，否则清空查询，见 [`App::open_find_in_files`]；
+/// 从其他入口打开时仍可沿用上次的查询。
 #[derive(Default)]
 pub struct SearchDialog {
     pub(crate) open: bool,
@@ -318,27 +318,30 @@ impl SearchDialog {
 }
 
 impl App {
-    /// 打开「在文件中查找」：按设置使用对话框或侧栏，查询始终为空。
+    /// 打开「在文件中查找」：仅在编辑区有合适的非空选区时传入选中文字，否则清空查询。
     ///
     /// 搜索选项和文件过滤条件保持不变。对话框没有可用工作区时与侧栏一样在打开的文件中搜索。
     pub(in crate::app) fn open_find_in_files(&mut self) {
+        let seed = self.files_search_selection_seed();
         if self.search_style() == winc_config::SearchStyle::Dialog
             && self.editor.workspace.is_some()
         {
-            self.open_search_dialog_empty();
+            self.open_search_dialog_for_find(seed);
         } else {
-            self.open_global_search_empty(false);
+            self.open_global_search_for_find(seed);
         }
     }
 
-    /// 打开搜索对话框并清空查询；用于「在文件中查找」。
-    fn open_search_dialog_empty(&mut self) {
+    /// 打开「在文件中查找」对话框，查询采用合适的选区文字，否则为空。
+    fn open_search_dialog_for_find(&mut self, seed: Option<String>) {
         let previous = self.search_dialog.query.text().to_owned();
         if !previous.is_empty() {
             self.search_dialog.query.remember();
             self.record_search_history(&previous);
         }
-        self.search_dialog.query.set_text("");
+        self.search_dialog
+            .query
+            .set_text(seed.as_deref().unwrap_or_default());
         self.open_search_dialog_core(None, false);
         self.search_dialog_changed(true);
     }

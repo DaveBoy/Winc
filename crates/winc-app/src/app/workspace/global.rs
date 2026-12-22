@@ -503,19 +503,24 @@ impl App {
         self.show_global_search(replace, seed);
     }
 
-    /// 打开侧栏的搜索面板并清空查询；用于「在文件中查找」（`⇧⌘F` / `Ctrl+Shift+F`）。
+    /// 用于「在文件中查找」（`⇧⌘F` / `Ctrl+Shift+F`）：传入选区文字，或在没有选区时清空查询。
     ///
-    /// 搜索选项和文件过滤条件保持不变。清空后不执行搜索，也不保留上一次的结果。
-    pub(in crate::app) fn open_global_search_empty(&mut self, replace: bool) {
-        let g = &mut self.panels.global;
-        g.engine.clear();
-        g.query.remember();
-        g.query.set_text("");
-        g.rebuild_rows();
-        g.selected = None;
-        g.scroll = 0.0;
-        g.due = None;
-        self.show_global_search(replace, None);
+    /// 搜索选项和文件过滤条件保持不变。无选区时清除旧结果和待执行搜索。
+    pub(in crate::app) fn open_global_search_for_find(&mut self, seed: Option<String>) {
+        if let Some(seed) = seed {
+            self.show_global_search(false, Some(seed));
+            self.panels.global.query.select_all();
+        } else {
+            let g = &mut self.panels.global;
+            g.engine.clear();
+            g.query.remember();
+            g.query.set_text("");
+            g.rebuild_rows();
+            g.selected = None;
+            g.scroll = 0.0;
+            g.due = None;
+            self.show_global_search(false, None);
+        }
     }
 
     /// 同 [`Self::open_global_search`]，查找内容换成 `seed`；为 `None` 时沿用上一次的查询并全选。
