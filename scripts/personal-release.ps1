@@ -7,8 +7,8 @@
 2. 将 dev 合并到个人分支并推送；冲突时停下，保留冲突现场供手动处理。
 3. 运行搜索相关测试。
 4. 创建一个 personal-v<版本>.<序号> 标签并推送。
-5. 由 GitHub Actions 构建 setup.exe，生成草稿 Release。
-6. 默认把草稿发布；使用 -Draft 保留草稿。
+5. 由 GitHub Actions 构建 setup.exe，生成包含上一个个人标签以来提交记录的草稿 Release。
+6. 默认发布附带更新记录的 Release；使用 -Draft 保留草稿。
 
 构建在 GitHub Actions 的 Windows 运行器上完成，不在本机生成便携 zip。
 #>
@@ -100,10 +100,8 @@ function Wait-ForWorkflow {
     $deadline = (Get-Date).AddMinutes(5)
     $run = $null
     while ((Get-Date) -lt $deadline) {
-        $runs = gh run list --repo $Repo --limit 30 --json databaseId,headSha,status,conclusion,url | ConvertFrom-Json
-        $run = @($runs) |
-            Where-Object { $_.headSha -eq $Commit } |
-            Select-Object -First 1
+        $runs = gh run list --repo $Repo --workflow 'Personal Windows Setup' --limit 30 --json databaseId,headSha,status,conclusion,url | ConvertFrom-Json
+        $run = @($runs) | Where-Object { $_.headSha -eq $Commit } | Select-Object -First 1
         if ($run) { break }
         Start-Sleep -Seconds 5
     }
@@ -116,6 +114,40 @@ function Wait-ForWorkflow {
         throw "工作流失败：$($run.url)"
     }
     return $run
+}
+
+function Get-ReleaseNotes {
+    param([string]$Repo, [string]$PreviousTag, [string]$NextTag, [string]$Version, [int]$Build)
+    $range = if ($PreviousTag) { "$PreviousTag..$NextTag" } else { $NextTag }
+    $commits = @(git log --no-merges --format='%H%x09%s' $range)
+    if ($LASTEXITCODE -ne 0) {
+        throw "无法读取 $range 的提交记录，停止创建 Release。"
+    }
+    $lines = @(
+        "Winc $Version · Personal Build $Build"
+        ''
+        '本次更新：'
+    )
+    if ($commits.Count -eq 0) {
+        $lines += '- 同步上游更新。'
+    } else {
+        foreach ($entry in $commits) {
+            $parts = $entry -split "`t", 2
+            $sha = $parts[0]
+            $subject = if ($parts.Count -gt 1) { $parts[1] } else { '更新' }
+            $short = $sha.Substring(0, [Math]::Min(7, $sha.Length))
+            $lines += "- $subject ([$short](https://github.com/$Repo/commit/$sha))"
+        }
+    }
+    $lines += @(
+        ''
+        "版本：$Version"
+        "个人构建：$Build"
+        "提交：$(git rev-parse HEAD)"
+        ''
+        '个人 Windows x64 安装包；未签名，未启用应用内更新。'
+    )
+    return ($lines -join "`n")
 }
 
 Require-CleanWorktree
@@ -172,6 +204,7 @@ if (-not $SkipTests) {
 
 $version = (Get-Content VERSION -Raw).Trim()
 Invoke-Git fetch origin --tags --prune
+$previousTag = @(git tag --list 'personal-v*' --sort=-version:refname | Select-Object -First 1)
 $Tag = Get-NextTag -Version $version -ExplicitTag $Tag
 if (git rev-parse -q --verify "refs/tags/$Tag") {
     throw "标签已存在：$Tag"
@@ -179,6 +212,10 @@ if (git rev-parse -q --verify "refs/tags/$Tag") {
 $build = [int]($Tag -replace '^.*\.(\d+)$', '$1')
 $repo = (gh repo view --json nameWithOwner --jq .nameWithOwner).Trim()
 $commit = (git rev-parse HEAD).Trim()
+$previousTagValue = if ($previousTag.Count -gt 0) { $previousTag[0] } else { '' }
+$notes = Get-ReleaseNotes -Repo $repo -PreviousTag $previousTagValue -NextTag HEAD -Version $version -Build $build
+$notesPath = Join-Path $env:TEMP "winc-personal-release-notes-$Tag.md"
+Set-Content -LiteralPath $notesPath -Value $notes -Encoding utf8
 
 Write-Host "`n[4/5] 创建并推送标签 $Tag" -ForegroundColor Cyan
 Write-Host "版本：$version，个人构建序号：$build"
@@ -197,14 +234,17 @@ if ($NoWait) {
 Write-Host "`n[5/5] 构建并上传 Release" -ForegroundColor Cyan
 $run = Wait-ForWorkflow -Repo $repo -Commit $commit
 
-if (-not $Draft) {
-    gh release edit $Tag --repo $repo --draft=false
-    if ($LASTEXITCODE -ne 0) {
-        throw "Release 已创建，但发布失败：$Tag"
-    }
+if ($Draft) {
+    gh release edit $Tag --repo $repo --notes-file $notesPath
+} else {
+    gh release edit $Tag --repo $repo --draft=false --notes-file $notesPath
+}
+if ($LASTEXITCODE -ne 0) {
+    throw "Release 已创建，但更新说明或发布失败：$Tag"
 }
 
 $url = (gh release view $Tag --repo $repo --json url --jq .url).Trim()
+Remove-Item -LiteralPath $notesPath -ErrorAction SilentlyContinue
 Write-Host "`n完成：$url" -ForegroundColor Green
 if ($Draft) {
     Write-Host "当前是草稿 Release；检查后可在 GitHub 页面发布。" -ForegroundColor Yellow
