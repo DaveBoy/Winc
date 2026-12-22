@@ -100,10 +100,9 @@ function Wait-ForWorkflow {
     $deadline = (Get-Date).AddMinutes(5)
     $run = $null
     while ((Get-Date) -lt $deadline) {
-        $runs = gh run list --repo $Repo --limit 30 --json databaseId,headSha,workflowName,status,conclusion,url,createdAt | ConvertFrom-Json
-        $run = $runs |
-            Where-Object { $_.headSha -eq $Commit -and $_.workflowName -eq 'Personal Windows Setup' } |
-            Sort-Object createdAt -Descending |
+        $runs = gh run list --repo $Repo --limit 30 --json databaseId,headSha,status,conclusion,url | ConvertFrom-Json
+        $run = @($runs) |
+            Where-Object { $_.headSha -eq $Commit } |
             Select-Object -First 1
         if ($run) { break }
         Start-Sleep -Seconds 5
