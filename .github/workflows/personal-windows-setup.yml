@@ -1,0 +1,110 @@
+name: Personal Windows Setup
+
+# Personal builds use a separate tag prefix so this workflow is not confused with the upstream
+# release workflow, which only builds under DEEIX-AI/Winc and triggers on v* tags.
+on:
+  push:
+    tags:
+      - "personal-v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: personal-windows-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Windows x64 setup
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.1
+      - name: Read version and build number
+        id: tag
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -match '^personal-v(.+)\.(\d+)$') {
+            $versionFromTag = $Matches[1]
+            $build = $Matches[2]
+          } else {
+            throw "unexpected personal tag: $tag"
+          }
+          $version = (Get-Content VERSION -Raw).Trim()
+          if ($versionFromTag -ne $version) {
+            throw "tag $tag does not match VERSION $version"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "build=$build" >> $env:GITHUB_OUTPUT
+      - name: Install NSIS and WiX
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install nsis --version=3.11 --allow-downgrade --yes --no-progress
+          choco install wixtoolset --version=3.14.1 --allow-downgrade --yes --no-progress
+      - name: Build and package setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = "${{ steps.tag.outputs.version }}"
+          $build = "${{ steps.tag.outputs.build }}"
+          rustup target add x86_64-unknown-linux-musl
+          $env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = 'rust-lld'
+          cargo build --release --locked --target x86_64-pc-windows-msvc -p winc -p winc-pty
+          cargo build --release --locked --target x86_64-unknown-linux-musl -p winc-watch
+          cargo xtask icons "target/x86_64-pc-windows-msvc/release/bundle/icons"
+          pwsh -NoProfile -File release/windows/conpty.ps1 -Destination "target/x86_64-pc-windows-msvc/release" -Target x86_64-pc-windows-msvc
+
+          # package.ps1 needs version and msiVersion only. Do not call config.mjs: it writes
+          # update-channel variables into GITHUB_ENV and would enable the official updater.
+          $env:WINC_MSI_VERSION_SOURCE = $version
+          $msi = (& node --input-type=module -e "import { msiVersion } from './release/common/config.mjs'; console.log(msiVersion(process.env.WINC_MSI_VERSION_SOURCE));").Trim()
+          if (-not $msi) { throw 'could not compute MSI version' }
+          @{ version = $version; msiVersion = $msi } |
+            ConvertTo-Json | Set-Content "$env:RUNNER_TEMP/build-config.json" -Encoding utf8
+          Remove-Item Env:WINC_MSI_VERSION_SOURCE
+
+          pwsh -NoProfile -File release/windows/package.ps1 -Phase installers -Target x86_64-pc-windows-msvc
+          $setup = "target/x86_64-pc-windows-msvc/release/bundle/nsis/Winc-$version-windows-x64-setup.exe"
+          if (-not (Test-Path $setup)) { throw "missing setup: $setup" }
+      - name: Upload draft release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = "${{ steps.tag.outputs.version }}"
+          $build = "${{ steps.tag.outputs.build }}"
+          $tag = $env:GITHUB_REF_NAME
+          $setup = "target/x86_64-pc-windows-msvc/release/bundle/nsis/Winc-$version-windows-x64-setup.exe"
+          $assetName = "Winc-$version-personal.$build-windows-x64-setup.exe"
+          $asset = Join-Path $env:RUNNER_TEMP $assetName
+          Copy-Item -LiteralPath $setup -Destination $asset -Force
+          $hash = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLower()
+          "$hash  $assetName" | Set-Content "$env:RUNNER_TEMP/SHA256SUMS" -Encoding ascii
+          $notes = @(
+            'Windows x64 setup from the personal branch.'
+            ''
+            "Version: $version"
+            "Personal build: $build"
+            "Commit: $env:GITHUB_SHA"
+            ''
+            'Unsigned personal build. In-app updates are disabled.'
+          ) -join "`n"
+          gh release create $tag $asset "$env:RUNNER_TEMP/SHA256SUMS" `
+            --repo $env:GH_REPO `
+            --verify-tag `
+            --title "Winc $version · Personal Build $build" `
+            --notes $notes `
+            --draft
+          "Release draft created for $tag." >> $env:GITHUB_STEP_SUMMARY
