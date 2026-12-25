@@ -59,7 +59,7 @@ pub struct AuxPanel {
     pub shown: Option<AuxKind>,
 }
 
-/// 「搜索」标签的查询和选项。恢复后不立即搜索，标签第一次显示时重新搜索。
+/// 「搜索」标签的查询和选项。恢复表单后等待用户提交。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AuxSearch {
     /// 查询的文字。
@@ -74,6 +74,12 @@ pub struct AuxSearch {
     pub mask_on: bool,
     /// 是否只在 `dir` 中搜索。
     pub in_dir: bool,
+    /// 当前文档或所有已打开文档；旧现场均为 false，沿用项目/目录范围。
+    pub current_file: bool,
+    /// 是否搜索所有已打开的文档。
+    pub open_only: bool,
+    /// 指定目录时不进入子目录。旧现场默认递归。
+    pub shallow: bool,
     /// 只在其中搜索的目录。
     pub dir: Option<PathBuf>,
     /// 区分大小写。
@@ -114,6 +120,9 @@ pub(super) fn aux_json(aux: &AuxSession) -> Json {
             ("ignored", Json::Bool(s.include_ignored)),
             ("maskOn", Json::Bool(s.mask_on)),
             ("inDir", Json::Bool(s.in_dir)),
+            ("currentFile", Json::Bool(s.current_file)),
+            ("openOnly", Json::Bool(s.open_only)),
+            ("shallow", Json::Bool(s.shallow)),
             ("case", Json::Bool(s.case_sensitive)),
             ("word", Json::Bool(s.whole_word)),
             ("regex", Json::Bool(s.regex)),
@@ -160,6 +169,9 @@ pub(super) fn read_aux(s: &BTreeMap<String, Json>) -> Option<AuxSession> {
             include_ignored: flag(s, "ignored"),
             mask_on: flag(s, "maskOn"),
             in_dir: flag(s, "inDir"),
+            current_file: flag(s, "currentFile"),
+            open_only: flag(s, "openOnly"),
+            shallow: flag(s, "shallow"),
             dir: s.get("dir").and_then(Json::as_str).map(PathBuf::from),
             case_sensitive: flag(s, "case"),
             whole_word: flag(s, "word"),
@@ -188,4 +200,39 @@ pub(super) fn read_aux(s: &BTreeMap<String, Json>) -> Option<AuxSession> {
         bottom: panel("bottom"),
         right: panel("right"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_scope_round_trip_and_old_directory_defaults() {
+        let legacy = Json::parse(r#"{"aux":{"search":{"inDir":true,"dir":"logs"}}}"#).unwrap();
+        let old = read_aux(legacy.as_object().unwrap())
+            .unwrap()
+            .search
+            .unwrap();
+        assert!(old.in_dir && !old.shallow && !old.open_only && !old.current_file);
+        for (current_file, open_only, in_dir) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let session = AuxSession {
+                tabs: vec![(AuxKind::Search, false)],
+                search: Some(AuxSearch {
+                    current_file,
+                    open_only,
+                    in_dir,
+                    shallow: true,
+                    query: "needle".into(),
+                    ..old.clone()
+                }),
+                ..Default::default()
+            };
+            let saved = Json::object(vec![("aux", aux_json(&session))]);
+            assert_eq!(read_aux(saved.as_object().unwrap()), Some(session));
+        }
+    }
 }

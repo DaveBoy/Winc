@@ -545,7 +545,7 @@ impl App {
         self.panels.global.due = None;
         self.panels.global.rebuild_rows();
         self.search_dialog.engine.clear();
-        self.search_dialog.due = None;
+        self.search_dialog.form_error = None;
         // Git 面板中的日志属于旧目录，与编辑区的标签一同关闭。
         self.close_panel_logs();
         // 提交视图的滚动位置、选中的文件、收起的目录是旧仓库的。

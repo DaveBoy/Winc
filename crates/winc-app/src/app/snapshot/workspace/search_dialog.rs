@@ -3,6 +3,113 @@
 
 use super::*;
 
+#[test]
+fn search_dialog_without_workspace_browses_and_remembers_directory() {
+    use crate::app::workspace::search_dialog::{DialogPart, SearchScope};
+    let dir = sample_folder("search-dialog-outside");
+    std::fs::write(dir.join("one.log"), "needle").unwrap();
+    std::fs::write(dir.join("src/two.log"), "needle").unwrap();
+    std::fs::write(dir.join("skip.log"), "needle").unwrap();
+    std::fs::write(dir.join(".ignore"), "skip.log\n").unwrap();
+    let mut app = blank_app(false);
+    paint(&mut app);
+    app.open_search_dialog();
+    assert_eq!(app.search_dialog.scope, SearchScope::Open);
+    app.search_dialog.query.set_text("needle");
+    for i in [3, 2, 1] {
+        app.press_search_dialog(DialogPart::Scope(i), 0.0, 0.0);
+        app.submit_search_dialog();
+        assert!(app.search_dialog.form_error.is_some());
+        assert!(app.search_dialog.open && app.search_dialog.engine.query().is_none());
+    }
+    app.cycle_search_dialog_focus(false);
+    assert_eq!(app.focus, Focus::SearchDirectory);
+    app.on_picked(crate::app::Pick::SearchDirectory(None), Some(dir.clone()));
+    assert!(app.editor.root().is_none());
+    assert_eq!(
+        app.search_dialog.directory.text(),
+        dir.to_string_lossy().as_ref()
+    );
+    app.toggle_search_mask();
+    app.edit_field(|field| field.insert("*.log, *.txt"));
+    paint(&mut app);
+    let parts = app.search_dialog_parts();
+    for (rect, expected) in [
+        (parts.directory, DialogPart::Directory),
+        (parts.browse, DialogPart::Browse),
+        (parts.recursive, DialogPart::Recursive),
+    ] {
+        assert_eq!(
+            app.search_dialog_part_at(rect.x + 2.0, rect.y + 2.0),
+            Some(expected)
+        );
+    }
+    app.press_search_dialog(DialogPart::Recursive, 0.0, 0.0);
+    assert!(app.search_dialog.engine.query().is_none());
+    app.submit_search_dialog();
+    app.search_dialog.engine.wait();
+    app.poll_search_dialog(Instant::now());
+    assert_eq!(app.search_dialog.hits.len(), 1);
+    let session = winc_config::AuxSession {
+        tabs: vec![(winc_config::AuxKind::Search, false)],
+        search: app.search_session(),
+        ..Default::default()
+    };
+    app.open_search_dialog_with(None);
+    app.press_search_dialog(DialogPart::Recursive, 0.0, 0.0);
+    app.press_search_dialog(DialogPart::Ignored, 0.0, 0.0);
+    assert_eq!(app.search_dialog.hits.len(), 1);
+    app.submit_search_dialog();
+    app.search_dialog.engine.wait();
+    app.poll_search_dialog(Instant::now());
+    assert_eq!(app.search_dialog.hits.len(), 3);
+    app.restore_result_tabs(Some(&session));
+    app.show_restored_result(None);
+    app.poll_search_dialog(Instant::now());
+    assert!(app.search_dialog.engine.query().is_none());
+    assert_eq!(app.search_session(), session.search);
+    assert!(app.search_dialog.shallow && !app.search_dialog.include_ignored);
+    assert!(app.editor.root().is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn search_dialog_invalid_draft_preserves_results_and_file_scope_ignores_filters() {
+    use crate::app::workspace::search_dialog::DialogPart;
+    let dir = search_folder("search-dialog-form-invalid");
+    let mut app = app_with(&dir, false);
+    app.open_path(&dir.join("a.txt"));
+    app.run(Command::Insert("needle\n".into()));
+    paint(&mut app);
+    app.open_search_dialog_with(Some("config".into()));
+    app.submit_search_dialog();
+    app.search_dialog.engine.wait();
+    app.poll_search_dialog(Instant::now());
+    let version = app.search_dialog.engine.version();
+    app.open_search_dialog_with(None);
+    for (text, pattern, mask) in [("", false, ""), ("[", true, ""), ("needle", false, "[z-a]")] {
+        app.search_dialog.query.set_text(text);
+        app.search_dialog.regex = pattern;
+        app.search_dialog.mask_on = true;
+        app.search_dialog.mask.set_text(mask);
+        app.submit_search_dialog();
+        assert!(app.search_dialog.open && app.search_dialog.form_error.is_some());
+        assert_eq!(app.search_dialog.engine.version(), version);
+        assert_eq!(app.search_dialog.engine.query().unwrap().text, "config");
+    }
+    app.press_search_dialog(DialogPart::Scope(2), 0.0, 0.0);
+    assert!(app.search_dialog.form_error.is_none());
+    assert_eq!(app.search_dialog_parts().mask.h, 0.0);
+    assert_eq!(app.search_dialog_parts().mask_toggle.w, 0.0);
+    app.submit_search_dialog();
+    app.search_dialog.engine.wait();
+    app.poll_search_dialog(Instant::now());
+    assert_eq!(app.search_dialog.hits.len(), 1);
+    assert!(app.search_dialog.engine.query().unwrap().include.is_empty());
+    assert!(app.search_session().unwrap().current_file);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// 查询、掩码和排除条件的编辑均保留已提交结果，包含清空查询和停靠后的查询输入。
 #[test]
 fn search_dialog_edits_keep_committed_results_until_submit() {
@@ -16,12 +123,14 @@ fn search_dialog_edits_keep_committed_results_until_submit() {
     app.poll_search_dialog(Instant::now());
     let before = app.search_dialog.hits.len();
     assert!(before > 1);
+    assert!(app.docked_search_shown());
+    app.open_search_dialog_with(None);
     app.search_dialog_select(1);
 
     app.search_dialog.query.select_all();
     app.edit_field(|f| f.insert("load_config"));
     app.poll_search_dialog(Instant::now() + std::time::Duration::from_secs(2));
-    assert!(app.search_dialog.due.is_none());
+    assert!(!app.search_dialog.engine.is_running());
     assert_eq!(app.search_dialog.engine.query().unwrap().text, "config");
     assert_eq!(app.search_dialog.hits.len(), before);
     assert_eq!(app.search_dialog.selected, 1);
@@ -69,9 +178,9 @@ fn search_dialog_edits_keep_committed_results_until_submit() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// 浮窗搜索按钮能命中并提交，选项和目录变化仍立即搜索。
+/// 浮窗搜索按钮能命中并提交，选项和目录变化需再次提交。
 #[test]
-fn search_dialog_button_submits_and_option_and_directory_changes_still_run() {
+fn search_dialog_button_submits_but_option_and_directory_changes_wait() {
     use crate::app::workspace::search_dialog::DialogPart;
     let dir = search_folder("search-dialog-submit-button");
     let mut app = app_with(&dir, false);
@@ -84,8 +193,11 @@ fn search_dialog_button_submits_and_option_and_directory_changes_still_run() {
     assert!(parts.query.right() <= parts.options[0].x);
     assert!(parts.mask_toggle.right() <= parts.search.x);
     app.press_search_dialog(DialogPart::Search, x, y);
+    assert!(!app.search_dialog.open && app.docked_search_shown());
     assert_eq!(app.search_dialog.engine.query().unwrap().text, "CONFIG");
     app.toggle_search_dialog_option(PanelButton::Case);
+    assert!(!app.search_dialog.engine.query().unwrap().case_sensitive);
+    app.submit_search_dialog();
     assert!(app.search_dialog.engine.query().unwrap().case_sensitive);
     app.search_dialog.engine.wait();
     app.poll_search_dialog(Instant::now());
@@ -93,6 +205,8 @@ fn search_dialog_button_submits_and_option_and_directory_changes_still_run() {
 
     app.search_dialog.query.set_text("config");
     app.open_search_dialog_in_dir(dir.join("src"));
+    assert_eq!(app.search_dialog.engine.query().unwrap().text, "CONFIG");
+    app.submit_search_dialog();
     app.search_dialog.engine.wait();
     app.poll_search_dialog(Instant::now());
     assert!(!app.search_dialog.hits.is_empty());
@@ -118,7 +232,7 @@ fn old_results_stay_until_new_ones_arrive() {
     paint(&mut app);
     app.open_search_dialog();
     app.search_dialog.query.set_text("config");
-    app.search_dialog_changed(true);
+    app.submit_search_dialog();
     app.search_dialog.engine.wait();
     app.poll_search_dialog(Instant::now());
     let before = app.search_dialog.hits.len();
@@ -126,7 +240,8 @@ fn old_results_stay_until_new_ones_arrive() {
     app.search_dialog_select(1);
 
     app.search_dialog.query.set_text("load_config");
-    app.search_dialog_changed(true);
+    app.submit_search_dialog();
+    app.open_search_dialog_with(None);
     assert!(app.search_dialog.stale);
     assert_eq!(app.search_dialog.hits.len(), before);
     // 这时回车不打开上一次的结果。
@@ -172,6 +287,18 @@ fn dock_find_in_current_file_works_on_untitled_and_exports_or_copies() {
         app.collect_engine_lines(&app.search_dialog.engine),
         "ERROR first ERROR repeat\nERROR second"
     );
+    use crate::app::workspace::search_dialog::DialogPart;
+    app.press_docked_search(DialogPart::File(0), 10.0, 10.0);
+    assert_eq!(app.search_dialog.row_count(), 1);
+    app.search_dialog_accept();
+    assert_eq!(app.search_dialog.row_count(), 4);
+    app.press_docked_search(DialogPart::Row(1), 15.0, 15.0);
+    let doc = app.editor.active().unwrap();
+    assert_eq!(doc.selection.from(), 22);
+    assert_eq!(doc.selection.to(), 27);
+    let (marks, current) = app.log_marks(doc, 1).unwrap();
+    assert_eq!((marks.len(), current), (2, Some(12)));
+    paint(&mut app);
 
     let before_tabs = app.editor.documents.len();
     app.open_docked_results_in_editor();
@@ -204,7 +331,7 @@ fn open_search_dialog_in_dir_scopes_results_and_docks_to_panel() {
     paint(&mut app);
     app.open_search_dialog_in_dir(sub_a.clone());
     app.search_dialog.query.set_text("needle");
-    app.search_dialog_changed(true);
+    app.submit_search_dialog();
     app.search_dialog.engine.wait();
     app.poll_search_dialog(Instant::now());
 
@@ -242,7 +369,8 @@ fn search_dialog_preview_horizontal_scrollbar_drags_to_scroll() {
     paint(&mut app);
     app.open_search_dialog();
     app.search_dialog.query.set_text("needle");
-    app.search_dialog_changed(true);
+    app.submit_search_dialog();
+    app.open_search_dialog_with(None);
     app.search_dialog.engine.wait();
     app.poll_search_dialog(Instant::now());
     paint(&mut app);
@@ -293,7 +421,8 @@ fn floating_search_dialog_exposes_copy_all_and_open_in_editor_buttons() {
     paint(&mut app);
     app.open_search_dialog();
     app.search_dialog.query.set_text("config");
-    app.search_dialog_changed(true);
+    app.submit_search_dialog();
+    app.open_search_dialog_with(None);
     app.search_dialog.engine.wait();
     app.poll_search_dialog(Instant::now());
     paint(&mut app);
@@ -359,9 +488,9 @@ fn search_scope_segments_fit_measured_labels_without_overlap() {
     assert!(narrow.scopes[3].right() <= narrow.track.right());
 }
 
-/// 「打开的文件」范围下重开对话框：打开的文档未变动时保留原选中项，文档增删或修改后自动重搜。
+/// 文档变化后重开弹窗仍保留旧结果，只有显式提交才重新收集已打开文档。
 #[test]
-fn open_files_scope_refreshes_on_reopen_only_when_documents_change() {
+fn open_files_scope_refreshes_on_submit_after_documents_change() {
     use crate::app::workspace::search_dialog::SearchScope;
 
     let dir = search_folder("search-dialog-open-refresh");
@@ -377,7 +506,7 @@ fn open_files_scope_refreshes_on_reopen_only_when_documents_change() {
     app.open_search_dialog();
     app.search_dialog.scope = SearchScope::Open;
     app.search_dialog.query.set_text("needle");
-    app.search_dialog_changed(true);
+    app.submit_search_dialog();
     app.search_dialog.engine.wait();
     app.poll_search_dialog(Instant::now());
     assert_eq!(app.search_dialog.hits.len(), 2);
@@ -392,13 +521,15 @@ fn open_files_scope_refreshes_on_reopen_only_when_documents_change() {
     assert_eq!(app.search_dialog.hits.len(), 2);
     app.close_search_dialog();
 
-    // 新打开另一个文件并添加未命名草稿后重开，结果随之更新。
+    // 新打开另一个文件并添加未命名草稿后重开，提交前仍是旧结果。
     app.open_path(&b);
     app.new_file();
     app.run(Command::Insert("needle four\n".into()));
     let end = app.editor.active().unwrap().text().end_pos();
     app.editor.active_mut().unwrap().selection = winc_core::Selection::point(end);
     app.open_search_dialog();
+    assert_eq!(app.search_dialog.hits.len(), 2);
+    app.submit_search_dialog();
     app.search_dialog.engine.wait();
     app.poll_search_dialog(Instant::now());
     assert_eq!(app.search_dialog.hits.len(), 4);
@@ -423,6 +554,7 @@ fn search_dialog_tracks_the_sidebar_directory_and_open_files_scope() {
         app.panels.global.include.set_text(folder);
         app.panels.global.open_only = open_only;
         app.open_search_dialog_from_panel();
+        app.submit_search_dialog();
         app.search_dialog.engine.wait();
         app.poll_search_dialog(Instant::now());
         let lines = app.collect_engine_lines(&app.search_dialog.engine);
@@ -464,7 +596,8 @@ fn split_pane_search_dialog_draw_does_not_reborrow_font_system() {
     app.pointer.mouse = (bg.x + bg.w / 2.0, bg.y + bg.h / 2.0);
     app.open_search_dialog();
     app.search_dialog.query.set_text("needle");
-    app.search_dialog_changed(true);
+    app.submit_search_dialog();
+    app.open_search_dialog_with(None);
     app.search_dialog.engine.wait();
     app.poll_search_dialog(Instant::now());
     paint(&mut app);

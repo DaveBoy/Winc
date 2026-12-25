@@ -40,7 +40,10 @@ impl App {
             include_ignored: d.include_ignored,
             mask_on: d.mask_on,
             in_dir: d.scope == SearchScope::Directory,
-            dir: d.dir.clone(),
+            current_file: d.scope == SearchScope::File,
+            open_only: d.scope == SearchScope::Open,
+            shallow: d.shallow,
+            dir: (!d.directory.text().is_empty()).then(|| PathBuf::from(d.directory.text())),
             case_sensitive: d.case_sensitive,
             whole_word: d.whole_word,
             regex: d.regex,
@@ -49,7 +52,7 @@ impl App {
 
     /// 换成现场 `session` 中的结果标签（没有记录时全部关掉），各标签回到原来的一侧，都不显示。
     ///
-    /// 「搜索」标签第一次显示时才重新搜索。书签标签显示时按工作区的书签列出，记下的文件已打开时
+    /// 「搜索」标签只恢复表单，等待显式提交。书签标签显示时按工作区的书签列出，记下的文件已打开时
     /// 它的书签排在最前。
     pub(in crate::app) fn restore_result_tabs(&mut self, session: Option<&AuxSession>) {
         self.list_results();
@@ -76,13 +79,23 @@ impl App {
             d.mask_on = s.mask_on;
             d.scope = if s.in_dir {
                 SearchScope::Directory
+            } else if s.current_file {
+                SearchScope::File
+            } else if s.open_only {
+                SearchScope::Open
             } else {
                 SearchScope::Project
             };
-            d.dir = s.dir.clone();
+            d.shallow = s.shallow;
+            d.directory.set_text(
+                &s.dir
+                    .as_deref()
+                    .map(|p| p.to_string_lossy())
+                    .unwrap_or_default(),
+            );
+            d.form_error = None;
             (d.case_sensitive, d.whole_word, d.regex) = (s.case_sensitive, s.whole_word, s.regex);
             d.engine.clear();
-            d.rerun = true;
         }
         for &(kind, right) in &session.tabs {
             let tab = match kind {

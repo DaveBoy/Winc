@@ -687,6 +687,26 @@ impl Screen<'_> {
                 );
             }
         }
+        if !self.show_matches
+            && let Some((hits, current)) = app.log_marks(self.doc, row.line)
+        {
+            let first = hits.partition_point(|m| m.cols.end < shown.start);
+            for hit in hits[first..]
+                .iter()
+                .take_while(|m| m.cols.start <= shown.end)
+            {
+                let active = current == Some(hit.cols.start);
+                self.spans(
+                    row,
+                    (line_start + hit.cols.start).min(line_end),
+                    (line_start + hit.cols.end).min(line_end),
+                    &mut |top, x0, x1| {
+                        let rect = Rect::new(x0, top + 1.0, (x1 - x0).max(2.0), lh - 2.0);
+                        draw_match(frame, p, rect, 3.0, active, text_rect);
+                    },
+                );
+            }
+        }
         if self.show_matches {
             let current = app.bars.search.current_match();
 

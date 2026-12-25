@@ -84,7 +84,10 @@ impl App {
         let first = (d.scroll / PICKER_ROW).max(0.0) as usize;
         let shown = (list_h / PICKER_ROW).ceil() as usize + 1;
         let (mut wanted, mut opened): (Vec<PathBuf>, Vec<(PathBuf, usize)>) = Default::default();
-        for &index in d.hits.iter().skip(first).take(shown) {
+        for row in first..(first + shown).min(d.row_count()) {
+            let Some(super::DialogPart::Row(index)) = d.row_part(row) else {
+                continue;
+            };
             let Some(place) = places.items.get(index) else {
                 continue;
             };

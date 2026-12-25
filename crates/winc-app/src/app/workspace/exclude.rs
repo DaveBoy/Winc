@@ -231,9 +231,7 @@ impl App {
         if !self.panels.global.query.text().is_empty() {
             self.global_changed(true);
         }
-        if !self.search_dialog.query.text().is_empty() {
-            self.search_dialog_changed(true);
-        }
+        // 搜索弹窗只在显式提交时使用新规则，不能在这里提交尚未完成的草稿。
     }
 
     /// 保存了文档 `id` 之后：它是某个打开的目录的项目配置时重新登记规则。

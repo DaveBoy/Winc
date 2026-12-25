@@ -44,6 +44,11 @@ pub enum Mode {
     Dependencies,
     /// 只搜索给出的文件。
     Files,
+    /// 只搜索目录的直接子文件。
+    Shallow {
+        /// 是否也搜索被忽略的文件。
+        ignored: bool,
+    },
 }
 
 /// 本机为远端的根目录登记的排除的条目（见 [`crate::set_exclude`]），随各个条件交给远端的
@@ -133,6 +138,8 @@ pub enum Record {
     },
     /// 遍历到了 [`Request::skip`] 中的第几个文件。
     Skipped(usize),
+    /// 未能遍历或搜索的条目数，与未保存文档的 `Skipped` 分开计数。
+    Unsearched(usize),
     /// 搜索结束；`truncated` 表示达到了上限，`gave_up` 表示有行因正则回溯过多而放弃。
     End {
         /// 是否因达到上限而停止。
@@ -161,6 +168,7 @@ impl Request {
             Mode::Tree { ignored } => out.u8(0).flag(ignored),
             Mode::Dependencies => out.u8(1),
             Mode::Files => out.u8(2),
+            Mode::Shallow { ignored } => out.u8(3).flag(ignored),
         };
         out.bytes(&self.root).list(&self.paths).list(&self.skip);
         self.exclude.encode(&mut out);
@@ -192,6 +200,9 @@ impl Request {
             },
             1 => Mode::Dependencies,
             2 => Mode::Files,
+            3 => Mode::Shallow {
+                ignored: input.flag()?,
+            },
             _ => return Err(invalid()),
         };
         let request = Self {
@@ -232,6 +243,9 @@ pub fn write_record(output: &mut impl Write, record: &Record) -> io::Result<()> 
         }
         Record::Skipped(index) => {
             out.u8(1).u64(*index as u64);
+        }
+        Record::Unsearched(count) => {
+            out.u8(3).u64(*count as u64);
         }
         Record::End { truncated, gave_up } => {
             out.u8(2).flag(*truncated).flag(*gave_up);
@@ -311,6 +325,7 @@ pub fn read_record(input: &mut impl Read) -> io::Result<Option<Record>> {
             }
         }
         1 => Record::Skipped(input.usize()?),
+        3 => Record::Unsearched(input.usize()?),
         2 => Record::End {
             truncated: input.flag()?,
             gave_up: input.flag()?,
@@ -506,7 +521,7 @@ pub fn serve(request: &Request, output: impl Write + Send) -> io::Result<()> {
     let matcher = Matcher::requiring(&query.text, query.options(), &query.required)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     let scope = match request.mode {
-        Mode::Tree { ignored } => Scope::Tree {
+        Mode::Tree { ignored } | Mode::Shallow { ignored } => Scope::Tree {
             dirs: paths()?,
             filter: Filter::new(&path(&request.root)?, &query.include, &query.exclude)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
@@ -531,7 +546,7 @@ pub fn serve(request: &Request, output: impl Write + Send) -> io::Result<()> {
     };
     let budget = Budget::new(request.limit);
     search_parallel(
-        scope.paths(budget.stop_flag()),
+        scope.search_paths(&budget, !matches!(request.mode, Mode::Shallow { .. })),
         &matcher,
         &budget,
         |searcher, file: &Path| {
@@ -565,6 +580,10 @@ pub fn serve(request: &Request, output: impl Write + Send) -> io::Result<()> {
         truncated: budget.truncated(),
         gave_up: matcher.gave_up(),
     };
+    if budget.skipped() > 0 {
+        send(&Record::Unsearched(budget.skipped()))
+            .map_err(|()| io::Error::from(io::ErrorKind::BrokenPipe))?;
+    }
     send(&end).map_err(|()| io::Error::from(io::ErrorKind::BrokenPipe))
 }
 

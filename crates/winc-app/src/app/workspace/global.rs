@@ -574,9 +574,6 @@ impl App {
         let root = self.editor.root().map(Path::to_path_buf);
         let query = self.panels.global.current_query();
 
-        // 有未保存修改的文档按内存中的内容搜索。
-        let dirty = self.dirty_ropes();
-
         let proxy = self.link.proxy.clone();
         let wake = move || {
             if let Some(proxy) = &proxy {
@@ -586,10 +583,11 @@ impl App {
 
         (self.panels.global.engine).set_extra_folders(self.extra_folders());
         if self.searches_open_only() {
-            let (files, untitled) = self.open_search_documents();
+            let docs = self.open_search_documents();
             let engine = &mut self.panels.global.engine;
-            engine.start_in_open(root.as_deref(), &query, files, untitled, wake);
+            engine.start_in_documents(root.as_deref(), &query, docs, wake);
         } else if let Some(root) = root {
+            let dirty = self.dirty_ropes();
             self.panels.global.engine.start(&root, &query, dirty, wake);
         }
         self.panels.global.scroll = 0.0;

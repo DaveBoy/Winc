@@ -77,7 +77,10 @@ impl Purpose {
             Purpose::Add => Verb::Add,
             Purpose::Pick(Pick::AddFolder) => Verb::Add,
             Purpose::Pick(
-                Pick::WorktreeFolder | Pick::Download(_) | Pick::PluginInputFolder { .. },
+                Pick::WorktreeFolder
+                | Pick::SearchDirectory(_)
+                | Pick::Download(_)
+                | Pick::PluginInputFolder { .. },
             ) => Verb::Select,
             Purpose::Pick(_) => Verb::Open,
         }
@@ -458,7 +461,7 @@ impl App {
         let home = (std::env::var_os("HOME")).and_then(|home| home.into_string().ok());
         let home = home.unwrap_or_default();
         let start = match &kind {
-            Pick::FolderOf(dir) => dir.to_str().unwrap_or(&home),
+            Pick::FolderOf(dir) | Pick::SearchDirectory(Some(dir)) => dir.to_str().unwrap_or(&home),
             Pick::PluginInputFolder { dir: Some(dir), .. } => dir.to_str().unwrap_or(&home),
             _ => &home,
         };

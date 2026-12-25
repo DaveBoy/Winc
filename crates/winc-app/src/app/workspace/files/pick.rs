@@ -25,6 +25,8 @@ pub enum Pick {
     OpenFolder,
     /// 只能选择目录，从参数指定的目录开始。
     FolderOf(PathBuf),
+    /// 只把所选目录填回查找表单，不切换工作区。
+    SearchDirectory(Option<PathBuf>),
     /// 选择目录，初始位置是参数指定的 WSL 发行版的根目录。
     WslFolder(#[cfg_attr(not(windows), allow(dead_code))] String),
     /// 把文档另存为，参数为要保存的文档。
@@ -117,6 +119,7 @@ impl Pick {
             | Pick::PluginFolder
             | Pick::DevelopmentPluginFolder
             | Pick::FolderOf(_)
+            | Pick::SearchDirectory(_)
             | Pick::WslFolder(_)
             | Pick::WorktreeFolder
             | Pick::AddFolder
@@ -149,6 +152,7 @@ impl Pick {
             Pick::KeyFile => t!("workspace-remote-dialog-key-choose"),
             Pick::RemoteServer(_) => t!("workspace-remote-import-choose"),
             Pick::OpenFolder | Pick::FolderOf(_) | Pick::WorktreeFolder => t!("cmd-open-folder"),
+            Pick::SearchDirectory(_) => t!("workspace-search-browse"),
             Pick::AddFolder => t!("cmd-add-folder"),
             Pick::WslFolder(_) => t!("cmd-open-wsl-folder"),
             Pick::SaveAs(_) => t!("cmd-save-as"),
@@ -224,6 +228,7 @@ impl App {
                 (name, dir)
             }
             Pick::FolderOf(dir) => (String::new(), Some(dir.clone())),
+            Pick::SearchDirectory(dir) => (String::new(), dir.clone()),
             Pick::KeyFile => (String::new(), crate::app::remote::key_dir()),
             Pick::RemoteServer(_) => (String::new(), None),
             Pick::SaveProject => self.project_save_place(),
@@ -440,6 +445,7 @@ impl App {
             Pick::Open
             | Pick::OpenFolder
             | Pick::FolderOf(_)
+            | Pick::SearchDirectory(_)
             | Pick::WslFolder(_)
             | Pick::WorktreeFolder
             | Pick::AddFolder
@@ -476,6 +482,7 @@ impl App {
             Pick::Open => self.open_picked_file(&path),
             Pick::OpenFolder | Pick::FolderOf(_) | Pick::WslFolder(_) => self.open_path(&path),
             Pick::WorktreeFolder => self.worktree_folder_picked(path),
+            Pick::SearchDirectory(_) => self.search_directory_picked(path),
             Pick::AddFolder => self.add_folder(&path),
             Pick::BackgroundImage => self.set_background_image(Some(path)),
             Pick::KeyFile => self.key_file_picked(&path),

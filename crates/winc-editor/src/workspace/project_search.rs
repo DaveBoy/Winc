@@ -25,6 +25,7 @@ use ropey::Rope;
 use winc_search::{Budget, Filter, Matcher, Searcher};
 pub use winc_search::{LineMatch, MAX_THREADS, Query};
 
+use crate::Content;
 use crate::document::{Document, DocumentId};
 use crate::editing::search::Search;
 use crate::workspace::tree::natural_cmp;
@@ -72,6 +73,39 @@ pub struct Untitled {
     pub text: Rope,
 }
 
+/// 打开文件搜索的输入。普通文档共享 Rope，大文件只复制句柄并共享片段表和索引。
+#[derive(Default)]
+pub struct OpenDocuments {
+    paths: Vec<PathBuf>,
+    names: HashMap<PathBuf, String>,
+    // 不在表中才读磁盘；快照失败也必须保留键，不能回退到未修改的原文。
+    snapshots: HashMap<PathBuf, Option<Content>>,
+}
+
+impl OpenDocuments {
+    /// 收集搜索发起时的文档状态，不读取大文件原文。
+    pub fn push(&mut self, doc: &Document) {
+        let path = doc.path.clone().unwrap_or_else(|| {
+            let key = untitled_key(doc.id);
+            self.names.insert(key.clone(), doc.name().into_owned());
+            key
+        });
+        if doc.path.is_none() || doc.is_dirty() {
+            let snapshot = match doc.text() {
+                Content::Rope(rope) => Some(Content::Rope(rope.clone())),
+                Content::Large(text) => text.try_clone().ok().map(Box::new).map(Content::Large),
+            };
+            self.snapshots.insert(path.clone(), snapshot);
+        }
+        self.paths.push(path);
+    }
+
+    /// 是否尚未收集任何文档。
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+}
+
 /// 未命名文档的键的前缀：以 NUL 开头，任何系统上的文件路径都不含 NUL。
 const UNTITLED_KEY: &str = "\0untitled-";
 
@@ -96,7 +130,7 @@ enum Mode {
     /// 根目录和附加目录下的依赖目录。
     Dependencies,
     /// 打开的文件（路径）和未命名的文档。
-    Open(Vec<PathBuf>, Vec<Untitled>),
+    Open(OpenDocuments),
 }
 
 /// 搜索条件有误的原因，各带一句给用户看的说明（[`ProjectSearch::error`] 返回其中的说明）。
@@ -151,6 +185,7 @@ pub struct ProjectSearch {
     root: PathBuf,
     /// 一并搜索的附加目录，见 [`Self::set_extra_folders`]。
     extra: Vec<PathBuf>,
+    shallow: bool,
     /// 各个附加目录在相对路径中的前缀和目录，每次 [`Self::start`] 时确定。
     labelled: Arc<[(String, PathBuf)]>,
     /// 按 `query` 编译好的匹配器，重新搜索个别文件时复用；查询为空或无法编译时为 `None`。
@@ -159,6 +194,8 @@ pub struct ProjectSearch {
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     total: usize,
     truncated: bool,
+    stopped: bool,
+    skipped: usize,
     /// 见 [`Self::remote_failed`]。
     remote_failed: bool,
     error: Option<SearchError>,
@@ -168,6 +205,39 @@ pub struct ProjectSearch {
 }
 
 impl ProjectSearch {
+    /// 下一次目录搜索是否递归进入子目录，默认开启；不影响打开文件和依赖搜索。
+    pub fn set_recursive(&mut self, recursive: bool) {
+        self.shallow = !recursive;
+    }
+
+    /// 不改变现有结果，按启动时的规则校验正则和路径过滤。
+    ///
+    /// # Errors
+    /// 返回可直接显示的查询错误说明。
+    pub fn validate_query(query: &Query) -> Result<(), String> {
+        Self::compile(Path::new(""), query)
+            .map(|_| ())
+            .map_err(|error| match error {
+                SearchError::Pattern(message) | SearchError::Filter(message) => message,
+            })
+    }
+
+    fn compile(root: &Path, query: &Query) -> Result<(Matcher, Filter), SearchError> {
+        let matcher =
+            Matcher::requiring(&query.text, query.options(), &query.required).map_err(|error| {
+                let error = error.to_string();
+                SearchError::Pattern(winc_i18n::t!("workspace-search-regex-error", error = error))
+            })?;
+        let filter = Filter::new(root, &query.include, &query.exclude).map_err(|error| {
+            let message = error.message;
+            SearchError::Filter(match error.exclude {
+                false => winc_i18n::t!("workspace-search-include-error", error = message),
+                true => winc_i18n::t!("workspace-search-exclude-error", error = message),
+            })
+        })?;
+        Ok((matcher, filter))
+    }
+
     /// 设置与工作区根目录一并搜索的附加目录，下一次 [`Self::start`] 起生效。
     ///
     /// 其中的文件的相对路径以该目录的前缀开头（与快速打开的文件表相同）。包含、排除的通配相对于
@@ -203,13 +273,39 @@ impl ProjectSearch {
         untitled: Vec<Untitled>,
         wake: impl Fn() + Send + Sync + 'static,
     ) {
-        let dirty = (files.iter())
-            .filter_map(|(path, rope)| Some((path.clone(), rope.clone()?)))
-            .collect();
-        let paths = files.into_iter().map(|(path, _)| path).collect();
-        let mode = Mode::Open(paths, untitled);
-        let root = root.unwrap_or(Path::new(""));
-        self.begin(root, query, dirty, Arc::new(wake), mode);
+        let mut docs = OpenDocuments::default();
+        for (path, rope) in files {
+            if let Some(rope) = rope {
+                docs.snapshots
+                    .insert(path.clone(), Some(Content::Rope(rope)));
+            }
+            docs.paths.push(path);
+        }
+        for doc in untitled {
+            let key = untitled_key(doc.id);
+            docs.names.insert(key.clone(), doc.name);
+            docs.snapshots
+                .insert(key.clone(), Some(Content::Rope(doc.text)));
+            docs.paths.push(key);
+        }
+        self.start_in_documents(root, query, docs, wake);
+    }
+
+    /// 同 [`Self::start_in_open`]，也支持按需读取有未保存修改的大文件快照。
+    pub fn start_in_documents(
+        &mut self,
+        root: Option<&Path>,
+        query: &Query,
+        docs: OpenDocuments,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) {
+        self.begin(
+            root.unwrap_or(Path::new("")),
+            query,
+            Vec::new(),
+            Arc::new(wake),
+            Mode::Open(docs),
+        );
     }
 
     /// 和 [`Self::start`] 一样，但只在根目录和附加目录下的依赖目录（`node_modules`、`.venv`
@@ -242,23 +338,10 @@ impl ProjectSearch {
             return;
         }
 
-        let matcher = match Matcher::requiring(&query.text, query.options(), &query.required) {
-            Ok(matcher) => matcher,
+        let (matcher, filter) = match Self::compile(root, query) {
+            Ok(pair) => pair,
             Err(error) => {
-                let error = error.to_string();
-                let message = winc_i18n::t!("workspace-search-regex-error", error = error);
-                self.error = Some(SearchError::Pattern(message));
-                return;
-            }
-        };
-        let filter = match Filter::new(root, &query.include, &query.exclude) {
-            Ok(filter) => filter,
-            Err(error) => {
-                let message = error.message;
-                self.error = Some(SearchError::Filter(match error.exclude {
-                    false => winc_i18n::t!("workspace-search-include-error", error = message),
-                    true => winc_i18n::t!("workspace-search-exclude-error", error = message),
-                }));
+                self.error = Some(error);
                 return;
             }
         };
@@ -268,12 +351,15 @@ impl ProjectSearch {
         let source = match mode {
             Mode::Dependencies => Source::Dependencies,
             Mode::Tree => Source::Tree(filter, query.include_ignored),
-            Mode::Open(files, mut untitled) => {
-                let files = files.into_iter().filter(|path| filter.admits(path));
-                if !query.include.trim().is_empty() {
-                    untitled.clear();
-                }
-                Source::Open(files.collect(), untitled)
+            Mode::Open(mut docs) => {
+                docs.paths.retain(|path| {
+                    if docs.names.contains_key(path) {
+                        query.include.trim().is_empty()
+                    } else {
+                        filter.admits(path)
+                    }
+                });
+                Source::Open(docs)
             }
         };
         self.launch(source, Arc::new(dirty.into_iter().collect()), None);
@@ -291,6 +377,8 @@ impl ProjectSearch {
         self.wake = None;
         self.total = 0;
         self.truncated = false;
+        self.stopped = false;
+        self.skipped = 0;
         self.remote_failed = false;
         self.error = None;
     }
@@ -339,6 +427,10 @@ impl ProjectSearch {
     ///
     /// 重新搜索一批文件时，送来的结果先存起来，搜完时才替换这些文件原有的结果（见 [`Refresh`]）。
     fn finish(&mut self, batch: Vec<FileResult>, done: bool) -> bool {
+        if done && let Some(job) = &self.job {
+            self.stopped |= job.run.manual_stop.load(Relaxed);
+            self.skipped += job.run.budget.skipped();
+        }
         if let Some(job) = &mut self.job
             && let Some(refresh) = &mut job.refresh
         {
@@ -388,7 +480,9 @@ impl ProjectSearch {
     /// 停止正在进行的搜索，保留已收到的结果，并记下结果不全。
     pub fn stop(&self) {
         if let Some(job) = &self.job {
-            job.run.budget.mark_truncated();
+            if !job.run.budget.truncated() {
+                job.run.manual_stop.store(true, Relaxed);
+            }
             job.run.stop();
         }
     }
@@ -408,9 +502,23 @@ impl ProjectSearch {
         self.total
     }
 
-    /// 是否因结果达到 [`MAX_RESULTS`] 或调用了 [`Self::stop`] 而停止搜索，即结果不全。
+    /// 是否手动停止了当前搜索。
+    pub fn stopped(&self) -> bool {
+        self.stopped
+            || self
+                .job
+                .as_ref()
+                .is_some_and(|job| job.run.manual_stop.load(Relaxed))
+    }
+
+    /// 未能遍历或按文本搜索的条目数，不含过滤掉的文件和正常零匹配的文件。
+    pub fn skipped(&self) -> usize {
+        self.skipped + self.job.as_ref().map_or(0, |job| job.run.budget.skipped())
+    }
+
+    /// 是否因结果达到 [`MAX_RESULTS`] 或手动停止而使结果不全。
     pub fn is_truncated(&self) -> bool {
-        self.truncated
+        self.truncated || self.stopped()
     }
 
     /// 是否有远端主机上的搜索没能完成（连接中断、远端出错），其中的文件没有全部搜索到。
@@ -510,6 +618,7 @@ impl ProjectSearch {
             Some(rope) => searcher.text(rope).map(|matches| (matches, false)),
             None => searcher.file(path),
         };
+        self.skipped += budget.skipped();
         if let Some((matches, _)) = &mut found {
             self.truncated |= budget.take(matches).is_break();
         }

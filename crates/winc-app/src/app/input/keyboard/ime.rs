@@ -334,7 +334,10 @@ impl App {
                     .get(index)
                     .is_some_and(|field| !field.disabled && !field.hidden && field.is_text_input())
             }),
-            Focus::SearchDialog | Focus::SearchMask | Focus::SearchExclude
+            Focus::SearchDialog
+            | Focus::SearchDirectory
+            | Focus::SearchMask
+            | Focus::SearchExclude
                 if self.search_dialog_normal() =>
             {
                 false

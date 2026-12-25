@@ -542,7 +542,10 @@ impl App {
             ToggleCase | ToggleWord | ToggleRegex
                 if matches!(
                     self.focus,
-                    Focus::SearchDialog | Focus::SearchMask | Focus::SearchExclude
+                    Focus::SearchDialog
+                        | Focus::SearchDirectory
+                        | Focus::SearchMask
+                        | Focus::SearchExclude
                 ) =>
             {
                 self.toggle_search_dialog_option(match action {

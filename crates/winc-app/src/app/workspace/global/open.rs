@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use ropey::Rope;
-use winc_editor::{Document, Untitled, untitled_id};
+use winc_editor::{Document, OpenDocuments, untitled_id};
 
 use super::*;
 
@@ -19,32 +19,13 @@ impl App {
     /// 修改时附带当前内容）和未命名的文档。终端、差异、日志、输出等不是文件内容的标签不在其中。
     ///
     /// 内容共享持有，不复制；耗时与打开的标签数有关。
-    pub(in crate::app::workspace) fn open_search_documents(
-        &self,
-    ) -> (Vec<(PathBuf, Option<Rope>)>, Vec<Untitled>) {
-        let mut files = Vec::new();
-        let mut untitled = Vec::new();
+    pub(in crate::app::workspace) fn open_search_documents(&self) -> OpenDocuments {
+        let mut open = OpenDocuments::default();
         let docs = self.editor.documents.iter();
         for doc in docs.filter(|d| !d.terminal && d.title.is_none() && d.edits_text()) {
-            match &doc.path {
-                Some(path) => {
-                    let rope = doc.is_dirty().then(|| doc.text().rope().cloned());
-                    files.push((path.clone(), rope.flatten()));
-                }
-                None => {
-                    if let Some(text) = doc.text().rope() {
-                        let name = doc.name().into_owned();
-                        let text = text.clone();
-                        untitled.push(Untitled {
-                            id: doc.id,
-                            name,
-                            text,
-                        });
-                    }
-                }
-            }
+            open.push(doc);
         }
-        (files, untitled)
+        open
     }
 
     /// 返回结果的键 `path` 对应的已打开文档：未命名的文档按键换回的标识找，其余按路径（含解开符号

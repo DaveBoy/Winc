@@ -41,6 +41,7 @@ impl ProjectSearch {
         }
         let walk = Walk {
             root: self.root.clone(),
+            recursive: !self.shallow,
             extra: Arc::clone(&self.labelled),
             query: query.clone(),
             matcher: matcher.clone(),
@@ -68,7 +69,7 @@ pub(super) enum Source {
     /// 只搜索这些文件（重新搜索一批文件）。
     Files(Vec<PathBuf>),
     /// 只搜索打开的文件和未命名的文档（整体搜索，见 [`ProjectSearch::start_in_open`]）。
-    Open(Vec<PathBuf>, Vec<Untitled>),
+    Open(OpenDocuments),
     /// 只搜索根目录和附加目录下的依赖目录，其中被忽略的文件也搜索。
     Dependencies,
 }
@@ -77,6 +78,7 @@ pub(super) enum Source {
 pub(super) struct Run {
     /// 匹配数的上限，以及停止标志。
     pub(super) budget: Budget,
+    pub(super) manual_stop: AtomicBool,
     /// 有远端主机上的搜索没能完成（连接中断、远端出错），结果不全。
     pub(super) remote_failed: AtomicBool,
     /// 进行中的远端搜索各自的结束句柄；停止后放进来的立即结束。
@@ -87,6 +89,7 @@ impl Default for Run {
     fn default() -> Self {
         Self {
             budget: Budget::new(MAX_RESULTS),
+            manual_stop: AtomicBool::new(false),
             remote_failed: AtomicBool::new(false),
             remote: Mutex::default(),
         }
@@ -116,6 +119,7 @@ impl Run {
 /// 一次搜索的后台部分。
 pub(super) struct Walk {
     pub(super) root: PathBuf,
+    pub(super) recursive: bool,
     /// 一并搜索的附加目录：相对路径中的前缀和目录。
     pub(super) extra: Arc<[(String, PathBuf)]>,
     pub(super) query: Query,
@@ -155,30 +159,49 @@ impl Walk {
                     .map(|request| request.dependencies())
                     .collect(),
             ),
-            Source::Files(files) | Source::Open(files, _) => {
+            Source::Files(files) | Source::Open(OpenDocuments { paths: files, .. }) => {
                 // 有未保存修改的远端文件按内存中的内容搜索，和本机的文件一起处理。
                 let (here, there): (Vec<PathBuf>, Vec<PathBuf>) = (files.iter().cloned())
                     .partition(|file| {
                         !winc_backend::is_remote(file) || self.dirty.contains_key(file)
+                            || matches!(&self.source, Source::Open(docs) if docs.snapshots.contains_key(file))
                     });
                 (Scope::Files(here), self.file_requests(there))
             }
         };
-        if let Source::Open(_, untitled) = &self.source
-            && self.search_untitled(untitled, sender).is_break()
-        {
-            let _ = sender.send(Message::Done);
-            (self.wake)();
-            return;
-        }
 
         thread::scope(|threads| {
             for request in &requests {
                 threads.spawn(|| self.search_remote(request, sender));
             }
-            let paths = scope.paths(self.run.budget.stop_flag());
+            let paths = scope.search_paths(&self.run.budget, self.recursive);
             winc_search::search_parallel(paths, &self.matcher, &self.run.budget, {
                 |searcher, path| {
+                    if let Source::Open(docs) = &self.source
+                        && let Some(snapshot) = docs.snapshots.get(path)
+                    {
+                        let matches = match snapshot {
+                            Some(Content::Rope(rope)) => searcher.text(rope),
+                            Some(Content::Large(text)) => searcher.on_demand(text.as_ref()),
+                            None => {
+                                self.run.budget.add_skipped(1);
+                                None
+                            }
+                        };
+                        if let Some(matches) = matches {
+                            if let Some(name) = docs.names.get(path) {
+                                return self.send(
+                                    path.to_path_buf(),
+                                    name.clone(),
+                                    matches,
+                                    false,
+                                    sender,
+                                );
+                            }
+                            return self.emit(path.to_path_buf(), matches, false, sender);
+                        }
+                        return ControlFlow::Continue(());
+                    }
                     let found = match self.dirty_rope(path) {
                         Some(rope) => searcher.text(rope).map(|matches| (matches, false)),
                         None => searcher.file(path),
@@ -214,22 +237,6 @@ impl Walk {
         candidates
             .iter()
             .find_map(|(p, rope)| (*p == real).then_some(rope))
-    }
-
-    /// 按内存中的内容搜索未命名的文档，结果以 [`untitled_key`] 为键、以名字为相对路径；达到
-    /// 上限、或界面线程已不再接收时返回 `Break`。
-    fn search_untitled(&self, untitled: &[Untitled], sender: &Sender<Message>) -> ControlFlow<()> {
-        let searcher = Searcher::new(&self.matcher, &self.run.budget);
-        for doc in untitled {
-            if self.run.budget.stopped() {
-                return ControlFlow::Break(());
-            }
-            if let Some(matches) = searcher.text(&doc.text) {
-                let (path, name) = (untitled_key(doc.id), doc.name.clone());
-                self.send(path, name, matches, false, sender)?;
-            }
-        }
-        ControlFlow::Continue(())
     }
 
     /// 记入一个文件的匹配并送给界面线程；达到上限、或界面线程已不再接收时返回 `Break`。

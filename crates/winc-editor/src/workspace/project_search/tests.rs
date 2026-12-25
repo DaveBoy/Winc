@@ -35,6 +35,205 @@ fn files(search: &ProjectSearch) -> Vec<&str> {
     search.results.iter().map(|f| f.relative.as_str()).collect()
 }
 
+#[test]
+fn dirty_large_open_search_uses_the_snapshot_and_never_falls_back_to_disk() {
+    let dir = scratch("open-large-snapshot");
+    write(&dir, "large.log", b"dle\r\nmarker\n");
+    let path = dir.join("large.log");
+    let mut doc = Document::open(DocumentId(1), path.clone()).unwrap();
+    let large = crate::LargeText::open(fs::File::open(&path).unwrap()).unwrap();
+    doc.text = Content::Large(Box::new(large));
+    doc.execute(crate::Command::Insert("前nee".into()), 10, 4);
+    assert!(doc.is_dirty());
+    let mut docs = OpenDocuments::default();
+    docs.push(&doc);
+    // 再次编辑不能影响已经捕获的快照。命中跨新增片段和原文，列按字符计。
+    doc.execute(crate::Command::Insert("!".into()), 10, 4);
+    let mut found = ProjectSearch::default();
+    found.start_in_documents(None, &query("needle"), docs, || {});
+    found.wait();
+    assert_eq!(found.total(), 1);
+    assert_eq!(found.results[0].matches[0].cols, 1..7);
+    assert_eq!(found.results[0].matches[0].preview, "前needle");
+
+    let mut docs = OpenDocuments::default();
+    docs.push(&doc);
+    docs.push(&Document::from_text(DocumentId(2), "dle\nmarker"));
+    found.start_in_documents(Some(&dir), &query("dle\nmarker"), docs, || {});
+    found.wait();
+    assert_eq!(found.skipped(), 1);
+    assert_eq!(found.total(), 1);
+    assert_eq!(found.results[0].path, untitled_key(DocumentId(2)));
+
+    let mut docs = OpenDocuments::default();
+    docs.push(&doc);
+    docs.snapshots.insert(path, None);
+    found.start_in_documents(None, &query("marker"), docs, || {});
+    found.wait();
+    assert_eq!(found.skipped(), 1);
+    assert_eq!(found.total(), 0);
+    drop(doc);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn on_demand_search_respects_cancellation_and_remaining_budget() {
+    let matcher = Matcher::new("hit", query("hit").options()).unwrap();
+    let budget = Budget::new(2);
+    let searcher = Searcher::new(&matcher, &budget);
+    let text = Rope::from_str("hit\nhit\nhit");
+    assert_eq!(searcher.on_demand(&text).unwrap().len(), 2);
+    budget.stop();
+    assert!(searcher.on_demand(&text).is_none());
+    assert_eq!(budget.skipped(), 0);
+    assert!(!budget.truncated());
+}
+
+#[test]
+fn recursive_option_controls_each_root_and_survives_clear() {
+    let dir = scratch("recursive-option");
+    let extra = scratch("recursive-extra");
+    write(&dir, "root.log", b"hit");
+    write(&dir, "nested/child.log", b"hit");
+    write(&extra, "extra.log", b"hit");
+    write(&extra, "nested/child.log", b"hit");
+    let mut found = ProjectSearch::default();
+    found.set_extra_folders(vec![extra.clone()]);
+    found.set_recursive(false);
+    found.start(&dir, &query("hit"), Vec::new(), || {});
+    found.wait();
+    assert_eq!(found.total(), 2);
+    assert!(
+        found
+            .results
+            .iter()
+            .all(|file| file.path.parent() == Some(dir.as_path())
+                || file.path.parent() == Some(extra.as_path()))
+    );
+    found.set_recursive(true);
+    found.start(&dir, &query("hit"), Vec::new(), || {});
+    found.wait();
+    assert_eq!(found.total(), 4);
+    assert!(!found.stopped());
+    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(extra);
+}
+
+#[test]
+fn validation_leaves_results_untouched_and_checks_both_glob_groups() {
+    let dir = scratch("validate-query");
+    write(&dir, "a.log", b"hit");
+    let found = search(&dir, &query("hit"));
+    let version = found.version();
+    for q in [
+        Query {
+            text: "[".into(),
+            regex: true,
+            ..Query::default()
+        },
+        Query {
+            include: "[z-a]".into(),
+            ..query("hit")
+        },
+        Query {
+            exclude: "[z-a]".into(),
+            ..query("hit")
+        },
+    ] {
+        assert!(ProjectSearch::validate_query(&q).is_err());
+    }
+    assert!(
+        ProjectSearch::validate_query(&Query {
+            include: "*.{log,txt}, ./src".into(),
+            ..query("hit")
+        })
+        .is_ok()
+    );
+    assert_eq!(found.total(), 1);
+    assert_eq!(found.version(), version);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn skipped_files_are_not_zero_match_files_and_reset_on_new_query() {
+    let dir = scratch("skipped-files");
+    write(&dir, "a.log", b"hit");
+    write(&dir, "empty.log", b"nothing");
+    write(&dir, "binary.dat", b"\0\x01hit");
+    let mut found = search(&dir, &query("hit"));
+    assert_eq!(found.total(), 1);
+    assert_eq!(found.skipped(), 1);
+    assert!(!found.stopped());
+    assert!(!found.is_truncated());
+    found.start(
+        &dir,
+        &Query {
+            include: "*.log".into(),
+            ..query("hit")
+        },
+        Vec::new(),
+        || {},
+    );
+    found.wait();
+    assert_eq!(found.skipped(), 0);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn missing_files_and_directories_are_counted_as_skipped() {
+    let dir = scratch("missing-search-input");
+    let absent = dir.join("absent");
+    let found = search(&absent, &query("hit"));
+    assert_eq!(found.skipped(), 1);
+    assert_eq!(found.total(), 0);
+    assert!(found.error().is_none());
+
+    let mut found = ProjectSearch::default();
+    found.start_in_open(None, &query("hit"), vec![(absent, None)], Vec::new(), || {});
+    found.wait();
+    assert_eq!(found.skipped(), 1);
+    assert_eq!(found.total(), 0);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn stopping_preserves_results_and_is_distinct_from_reaching_limit() {
+    let dir = scratch("stop-state");
+    write(&dir, "a.log", b"hit");
+    let mut found = ProjectSearch::default();
+    found.start(&dir, &query("hit"), Vec::new(), || {});
+    found.stop();
+    assert!(found.stopped());
+    found.wait();
+    assert!(found.stopped());
+    assert!(found.is_truncated());
+    found.start(&dir, &query("hit"), Vec::new(), || {});
+    found.wait();
+    assert_eq!(found.total(), 1);
+    assert!(!found.stopped());
+    write(&dir, "many.log", "hit ".repeat(MAX_RESULTS + 1).as_bytes());
+    let found = search(&dir, &query("hit"));
+    assert!(found.is_truncated());
+    assert!(!found.stopped());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cancelled_query_cannot_deliver_results_into_its_replacement() {
+    let dir = scratch("replace-running-query");
+    write(&dir, "old.log", "old ".repeat(MAX_RESULTS).as_bytes());
+    write(&dir, "new.log", b"new");
+    let mut found = ProjectSearch::default();
+    found.start(&dir, &query("old"), Vec::new(), || {});
+    found.stop();
+    found.start(&dir, &query("new"), Vec::new(), || {});
+    found.wait();
+    assert_eq!(files(&found), ["new.log"]);
+    assert_eq!(found.total(), 1);
+    assert!(!found.stopped());
+    let _ = fs::remove_dir_all(dir);
+}
+
 /// 包含与排除的 glob 决定搜索和「全部替换」改动哪些文件。
 #[test]
 fn include_and_exclude_globs() {

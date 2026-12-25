@@ -9,7 +9,7 @@ use std::thread;
 
 use winc_core::Lines;
 
-use crate::lines::{LineMatch, search_lines};
+use crate::lines::{LineMatch, collect, search_lines};
 use crate::matcher::Matcher;
 use crate::query::Filter;
 use crate::scan::search_file;
@@ -49,8 +49,36 @@ pub enum Scope {
 impl Scope {
     /// 依次给出要搜索的文件；目录边遍历边给出。`stop` 置位后查找嵌套版本库提前结束。
     pub fn paths<'a>(&'a self, stop: &'a AtomicBool) -> Box<dyn Iterator<Item = PathBuf> + 'a> {
-        let files = |builder: ignore::WalkBuilder| {
-            (builder.build().flatten())
+        self.walk_paths(stop, true, None)
+    }
+
+    /// 搜索任务的遍历：记录遍历失败，非递归时仅列出各根目录的直接子文件。
+    pub fn search_paths<'a>(
+        &'a self,
+        budget: &'a Budget,
+        recursive: bool,
+    ) -> Box<dyn Iterator<Item = PathBuf> + 'a> {
+        self.walk_paths(budget.stop_flag(), recursive, Some(budget))
+    }
+
+    fn walk_paths<'a>(
+        &'a self,
+        stop: &'a AtomicBool,
+        recursive: bool,
+        budget: Option<&'a Budget>,
+    ) -> Box<dyn Iterator<Item = PathBuf> + 'a> {
+        let files = move |builder: ignore::WalkBuilder| {
+            builder
+                .build()
+                .take_while(move |_| !stop.load(Relaxed))
+                .filter_map(move |entry| {
+                    if entry.is_err()
+                        && let Some(budget) = budget
+                    {
+                        budget.add_skipped(1);
+                    }
+                    entry.ok()
+                })
                 .filter(|entry| {
                     (entry.file_type()).is_some_and(|kind| is_listed_file(kind, entry.path()))
                 })
@@ -69,13 +97,17 @@ impl Scope {
                         walker(root)
                     };
                     builder.overrides(filter.pruning());
+                    if !recursive {
+                        builder.max_depth(Some(1));
+                    }
                     files(builder).filter(|path| filter.includes(path))
                 };
                 // 目录走完之后再找嵌套版本库，先给出的结果不必等待查找。
-                let nested = std::iter::once(*ignored).flat_map(move |ignored| {
-                    let roots = match ignored {
-                        true => Vec::new(),
-                        false => nested_repositories(dir, stop),
+                let nested = std::iter::once(()).flat_map(move |()| {
+                    let roots = if recursive && !*ignored && !stop.load(Relaxed) {
+                        nested_repositories(dir, stop)
+                    } else {
+                        Vec::new()
                     };
                     roots.into_iter().flat_map(move |root| walk(&root))
                 });
@@ -98,6 +130,7 @@ pub struct Budget {
     count: AtomicUsize,
     /// 已搜索的文件数，由多个线程共用。
     scanned: AtomicUsize,
+    skipped: AtomicUsize,
     /// 是否因达到上限而停止，即结果不全。
     truncated: AtomicBool,
     /// 搜索是否应当停止：被取消，或达到了上限。
@@ -111,6 +144,7 @@ impl Budget {
             limit,
             count: AtomicUsize::new(0),
             scanned: AtomicUsize::new(0),
+            skipped: AtomicUsize::new(0),
             truncated: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         }
@@ -154,6 +188,16 @@ impl Budget {
         self.scanned.load(Relaxed)
     }
 
+    /// 无法遍历的条目和未能按文本搜索的文件数，不含被过滤或正常零匹配的文件。
+    pub fn skipped(&self) -> usize {
+        self.skipped.load(Relaxed)
+    }
+
+    /// 合并本机或远端的跳过计数。
+    pub fn add_skipped(&self, count: usize) {
+        self.skipped.fetch_add(count, Relaxed);
+    }
+
     /// 让搜索尽快停止。
     pub fn stop(&self) {
         self.stop.store(true, Relaxed);
@@ -193,19 +237,44 @@ impl<'a> Searcher<'a> {
     /// 第二项表示是否有字节按 U+FFFD 替换字符解码。
     pub fn file(&mut self, path: &Path) -> Option<(Vec<LineMatch>, bool)> {
         let limit = self.budget.remaining()?;
-        let (matches, lossy) = search_file(
+        let Some((matches, lossy)) = search_file(
             &self.matcher,
             &mut self.buffer,
             path,
             limit,
             self.budget.stop_flag(),
-        )?;
+        ) else {
+            if !self.budget.stopped() {
+                self.budget.add_skipped(1);
+            }
+            return None;
+        };
         (!matches.is_empty()).then_some((matches, lossy))
     }
 
     /// 搜索内存中的文本（有未保存修改的文档）；没有匹配时返回 `None`。
     pub fn text(&self, text: &impl Lines) -> Option<Vec<LineMatch>> {
         let matches = search_lines(&self.matcher, text, self.budget.remaining()?);
+        (!matches.is_empty()).then_some(matches)
+    }
+
+    /// 搜索按需读取的快照。与磁盘大文件一样跳过需要拼接全文的跨行查询。
+    pub fn on_demand(&self, text: &impl Lines) -> Option<Vec<LineMatch>> {
+        if self.budget.stopped() {
+            return None;
+        }
+        if self.matcher.is_multiline() {
+            self.budget.add_skipped(1);
+            return None;
+        }
+        let limit = self.budget.remaining()?;
+        let mut matches = Vec::new();
+        text.visit_lines(0, crate::file::LINE_CAP, |index, _, line| {
+            if self.budget.stopped() {
+                return ControlFlow::Break(());
+            }
+            collect(&self.matcher, index, line, &mut matches, limit)
+        });
         (!matches.is_empty()).then_some(matches)
     }
 }

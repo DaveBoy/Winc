@@ -141,6 +141,8 @@ pub struct Palette {
     pub search_match: Color,
     /// 查找结果中当前匹配的底色，比 `search_match` 更醒目。
     pub search_current: Color,
+    /// 搜索结果列表和上下文预览中的命中背景。
+    pub search_result: Color,
     /// 滚动条标尺上查找结果的颜色。
     pub search_ruler: Color,
     /// 配对括号的底色。
@@ -562,14 +564,19 @@ impl Palette {
             // 查找结果采用「淡黄（其余）+ 亮橙琥珀（当前）」双层对比：与蓝色选区/相同词、
             // 绿色 Git 标记和红色错误都清晰区分，无需描边即可一眼定位当前匹配。
             search_match: if dark {
-                Color::hex(0xE8B34A).alpha(0.18)
+                Color::hex(0xE8B34A).alpha(0.32)
             } else {
-                Color::hex(0xF5C542).alpha(0.24)
+                Color::hex(0xFFEB3B).alpha(0.66)
             },
             search_current: if dark {
-                Color::hex(0xFF9F1C).alpha(0.50)
+                Color::hex(0xED7300).alpha(0.58)
             } else {
-                Color::hex(0xFF9F1C).alpha(0.62)
+                Color::hex(0xFF9800).alpha(0.84)
+            },
+            search_result: if dark {
+                Color::hex(0xD7A528).alpha(0.40)
+            } else {
+                Color::hex(0xFFE066).alpha(0.78)
             },
             search_ruler: if dark {
                 Color::hex(0xFFA726).alpha(0.88)

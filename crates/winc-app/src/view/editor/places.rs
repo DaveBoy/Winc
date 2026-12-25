@@ -306,6 +306,9 @@ pub(in crate::view) fn draw_rows(
     view: &PlacesView,
 ) {
     let (p, list, scroll) = (&*app.palette, parts.list, drawn_scroll(view.scroll));
+    if view.preview.is_none() && app.search_dialog.pinned.is_none() {
+        return draw_grouped_rows(app, frame, parts, view);
+    }
     let rows: Vec<(usize, &Place)> = parts
         .visible(scroll, view.hits.len())
         .filter_map(|i| Some((i, view.places.items.get(*view.hits.get(i)?)?)))
@@ -373,6 +376,67 @@ pub(in crate::view) fn draw_rows(
         let code_w = (label_x - CODE_GAP - code_x).max(0.0);
         let code = Rect::new(code_x, row.y, code_w, row.h);
         frame.within(clip, |frame| draw_code(app, frame, place, code));
+    }
+}
+
+/// 只绘制视口内的文件标题与匹配行；文件名、目录和命中数分别截断，保留同名文件的区别。
+fn draw_grouped_rows(app: &App, frame: &mut Frame<'_>, parts: &PickerParts, view: &PlacesView) {
+    use crate::app::workspace::search_dialog::{DialogPart, ResultRow};
+    let d = &app.search_dialog;
+    let p = &*app.palette;
+    let scroll = drawn_scroll(view.scroll);
+    let selected = d.selected_row();
+    let hover = match app.pointer.hover {
+        Hover::SearchDock(DialogPart::File(i)) | Hover::SearchDialog(DialogPart::File(i)) => {
+            Some(i)
+        }
+        _ => None,
+    };
+    for i in parts.visible(scroll, d.row_count()) {
+        let row = parts.row(i, scroll);
+        let clip = row.intersect(parts.list);
+        let right = row.right() - 14.0;
+        let entry = d.groups.rows[i];
+        let (index, hovered) = match entry {
+            ResultRow::File { first, .. } => (first, hover == Some(first)),
+            ResultRow::Hit(hit) => (hit, view.hovered == Some(hit)),
+        };
+        let Some(place) = view.places.items.get(index) else {
+            continue;
+        };
+        if i == selected || hovered {
+            let color = if i == selected { p.selected } else { p.hover };
+            frame.rect_clipped(row.inset(6.0, 1.0), RADIUS_ROW, color, clip);
+        }
+        if let ResultRow::File { count, folded, .. } = entry {
+            let dir = if folded {
+                icons::Direction::Right
+            } else {
+                icons::Direction::Down
+            };
+            let cy = icon_center_y(app, row, app.fonts.ui);
+            icons::chevron(frame, (row.x + 17.0, cy), 7.0, dir, p.text_muted, clip);
+            let name = file_name(place);
+            draw_file_icon(frame, app, (row.x + 29.0, cy), name, clip);
+            let count = format!("({count})");
+            let end = right - frame.measure(Font::ui(app.fonts.ui_small), &count);
+            ui_text_small(frame, app, end, row, &count, p.text, clip);
+            let x = row.x + 35.0 + icons::FILE_WIDTH;
+            let name = ellipsize(frame, name, app.fonts.ui, (end - x - 8.0).max(0.0) * 0.55);
+            let x = ui_text(frame, app, x, row, &name, p.text, clip) + 8.0;
+            if winc_editor::untitled_id(&place.path).is_none()
+                && let Some(parent) = place.path.parent()
+            {
+                let parent = parent.to_string_lossy();
+                let dir = ellipsize(frame, &parent, app.fonts.ui_small, (end - 8.0 - x).max(0.0));
+                ui_text_small(frame, app, x, row, &dir, p.text_dim, clip);
+            }
+        } else {
+            let label = format!("{}:{}", place.line + 1, place.col.unwrap_or(0) + 1);
+            let x = ui_text_small(frame, app, row.x + 30.0, row, &label, p.text_muted, clip) + 12.0;
+            let area = Rect::new(x, row.y, (right - x).max(0.0), row.h);
+            frame.within(clip, |frame| draw_code(app, frame, place, area));
+        }
     }
 }
 
@@ -468,7 +532,7 @@ pub(in crate::view) fn draw_code_from(
             let x0 = x_of(first.2) - 2.0;
             let x1 = x_of(last.2 + last.3) + 2.0;
             let back = Rect::new(x0, area.y + 3.0, x1 - x0, area.h - 6.0);
-            frame.rect_clipped(back, 3.0, p.search_match, area);
+            frame.rect_clipped(back, 3.0, p.search_result, area);
         }
     }
 

@@ -261,6 +261,9 @@ impl Hover {
                 | Hover::SearchDialog(
                     workspace::search_dialog::DialogPart::Option(_)
                         | workspace::search_dialog::DialogPart::MaskToggle
+                        | workspace::search_dialog::DialogPart::Search
+                        | workspace::search_dialog::DialogPart::Browse
+                        | workspace::search_dialog::DialogPart::Recursive
                         | workspace::search_dialog::DialogPart::Ignored
                         | workspace::search_dialog::DialogPart::Dock
                         | workspace::search_dialog::DialogPart::Stop

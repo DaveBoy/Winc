@@ -148,8 +148,23 @@ workspace-search-searching-scanned = { $files ->
        *[other] { $files } files
     } searched, searching…
 workspace-search-stopped = Search stopped before finding a match
+workspace-search-manual = Stopped
+workspace-search-cap = Limit reached, results incomplete
+workspace-search-finished = Complete
+workspace-search-unsearched = Skipped: { $count }
+workspace-search-outdated = Document closed or changed. Search again.
 workspace-search-scope-project = In Project
 workspace-search-scope-directory = Directory
+workspace-search-browse = Choose a directory to search…
+workspace-search-recursive = Include subfolders
+workspace-search-invalid-directory = Enter or choose a valid directory
+workspace-search-no-current = No searchable text document is active
+workspace-search-no-open = No text documents are open
+workspace-search-filter-hint = Comma-separated: *.log, *.txt. Blank: all. Project exclusions still apply.
+workspace-search-ignored-off = Skip files ignored by .gitignore, .ignore, etc.
+workspace-search-ignored-on = Include files ignored by .gitignore, .ignore, etc.
+workspace-search-open-hint = Ignore rules do not apply. An Include pattern skips untitled documents.
+workspace-search-submit-hint = Press Enter or click the magnifier to search and show results below.
 workspace-search-scope-file = Current File
 workspace-search-scope-open = Open Files
 workspace-search-dock-bottom = Show in Terminal

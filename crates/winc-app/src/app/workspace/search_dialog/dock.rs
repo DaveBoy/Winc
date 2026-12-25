@@ -21,7 +21,7 @@ impl App {
         }
         let list = self.shown_list().list;
         let d = &self.search_dialog;
-        Some((list, d.scroll, d.hits.len() as f32 * PICKER_ROW))
+        Some((list, d.scroll, d.row_count() as f32 * PICKER_ROW))
     }
 
     /// 正在显示的结果列表：对话框打开时是对话框中的，否则是辅助栏中的。
@@ -321,14 +321,17 @@ impl App {
             });
         }
         let row = (dock.list.list.contains(x, y))
-            .then(|| dock.list.row_at(y, self.search_dialog.scroll))
+            .then(|| {
+                dock.list
+                    .row_at(y, winc_layout::drawn_scroll(self.search_dialog.scroll))
+            })
             .flatten()
-            .filter(|&i| i < self.search_dialog.hits.len());
-        Some(row.map_or(DialogPart::Body, DialogPart::Row))
+            .and_then(|i| self.search_dialog.row_part(i));
+        Some(row.unwrap_or(DialogPart::Body))
     }
 
     /// 处理在辅助栏的「搜索」标签中部位 `part` 上按下鼠标左键：查询框放进焦点，开关切换，单击
-    /// 一行选中，双击打开。
+    /// 文件标题切换折叠，单击匹配打开，固定的位置列表保留双击打开。
     pub(in crate::app) fn press_docked_search(&mut self, part: DialogPart, x: f32, y: f32) {
         match part {
             DialogPart::Search => {
@@ -361,12 +364,16 @@ impl App {
                 self.open_docked_results_in_editor();
                 return;
             }
+            DialogPart::File(first) => {
+                self.set_focus(Focus::SearchDock);
+                self.toggle_result_group(first);
+            }
             DialogPart::Row(i) => {
                 self.set_focus(Focus::SearchDock);
-                let double = self.click_count(x, y) == 2;
+                let open = self.search_dialog.pinned.is_none() || self.click_count(x, y) == 2;
                 self.search_dialog.picked = true;
                 self.search_dialog_select(i);
-                if double {
+                if open {
                     self.search_dialog_accept();
                 }
             }
@@ -384,7 +391,7 @@ impl App {
     /// 复制辅助栏结果列表中当前选中项所在行的完整文字。
     pub(in crate::app) fn copy_docked_search_line(&mut self) {
         let d = &self.search_dialog;
-        if d.stale {
+        if d.stale || d.header_selected() {
             return;
         }
         let Some(place) = d.places.as_ref().and_then(|p| p.items.get(d.selected)) else {

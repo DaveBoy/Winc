@@ -94,7 +94,10 @@ impl App {
             Focus::Results => Some(Listed::Results),
             Focus::Outline => Some(Listed::Outline),
             Focus::CommitList => Some(Listed::Changes),
-            Focus::SearchDialog | Focus::SearchMask | Focus::SearchExclude
+            Focus::SearchDialog
+            | Focus::SearchDirectory
+            | Focus::SearchMask
+            | Focus::SearchExclude
                 if self.search_dialog_normal() =>
             {
                 Some(Listed::Dialog)

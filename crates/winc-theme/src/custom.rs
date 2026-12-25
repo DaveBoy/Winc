@@ -40,7 +40,7 @@ const COLOR_KEYS: [&str; 11] = [
 /// `colors.gutter` 的键：普通行、光标所在行的行号。
 const GUTTER_KEYS: [&str; 2] = ["normal", "current"];
 /// `colors.search` 的键：普通匹配、当前匹配、概览标尺。
-const SEARCH_KEYS: [&str; 3] = ["match", "current", "ruler"];
+const SEARCH_KEYS: [&str; 4] = ["match", "current", "ruler", "resultMatch"];
 /// `colors.git` 的键。
 const GIT_KEYS: [&str; 5] = ["modified", "added", "deleted", "conflict", "untracked"];
 /// `colors.diff` 的键：修改、新增、删除。
@@ -142,7 +142,7 @@ pub(super) fn parse_theme(id: &str, text: &str) -> Result<(UserTheme, Vec<String
     if let Some(tinted_rows) = tinted_rows {
         tokens.tinted_rows = tinted_rows;
     }
-    let mut search = [None; 3];
+    let mut search = [None; SEARCH_KEYS.len()];
     if let Some(colors) = fields.get("colors") {
         apply_colors(&mut tokens, &mut search, colors, &mut problems);
     }
@@ -156,6 +156,7 @@ pub(super) fn parse_theme(id: &str, text: &str) -> Result<(UserTheme, Vec<String
     palette.search_match = search[0].unwrap_or(palette.search_match);
     palette.search_current = search[1].unwrap_or(palette.search_current);
     palette.search_ruler = search[2].unwrap_or(palette.search_ruler);
+    palette.search_result = search[3].unwrap_or(palette.search_result);
     Ok((
         UserTheme {
             id: id.to_owned(),
@@ -171,7 +172,7 @@ pub(super) fn parse_theme(id: &str, text: &str) -> Result<(UserTheme, Vec<String
 
 fn apply_colors(
     tokens: &mut Tokens,
-    search: &mut [Option<Color>; 3],
+    search: &mut [Option<Color>; SEARCH_KEYS.len()],
     value: &Json,
     problems: &mut Vec<String>,
 ) {
@@ -275,6 +276,7 @@ pub(super) fn theme_file(name: &str, base: &str, tokens: &Tokens, palette: &Pale
         palette.search_match,
         palette.search_current,
         palette.search_ruler,
+        palette.search_result,
     ];
     let lines = SEARCH_KEYS
         .iter()
@@ -398,8 +400,7 @@ mod tests {
 
     #[test]
     fn search_overrides_preserve_alpha_when_copied() {
-        let text =
-            r##"{"colors":{"search":{"match":"#1234","current":"#fedcba80","ruler":"#abc"}}}"##;
+        let text = r##"{"colors":{"search":{"match":"#1234","current":"#fedcba80","ruler":"#abc","resultMatch":"#ffe066"}}}"##;
         let (theme, problems) = parse_theme("custom", text).unwrap();
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(
@@ -411,6 +412,7 @@ mod tests {
             parse_color("#FEDCBA80").unwrap()
         );
         assert_eq!(theme.palette.search_ruler, Color::hex(0xAABBCC));
+        assert_eq!(theme.palette.search_result, Color::hex(0xFFE066));
         let copy = theme_file("copy", theme.base, &theme.tokens, &theme.palette);
         let (copy, problems) = parse_theme("copy", &copy).unwrap();
         assert!(problems.is_empty(), "{problems:?}");

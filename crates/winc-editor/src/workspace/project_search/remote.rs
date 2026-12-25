@@ -44,7 +44,12 @@ impl Walk {
                     _ => at.path.clone(),
                 };
                 let paths = vec![at.path.clone()];
-                Some(self.remote(dir.clone(), &at, Mode::Tree { ignored }, base, paths))
+                let mode = if self.recursive {
+                    Mode::Tree { ignored }
+                } else {
+                    Mode::Shallow { ignored }
+                };
+                Some(self.remote(dir.clone(), &at, mode, base, paths))
             })
             .collect()
     }
@@ -136,6 +141,10 @@ impl Walk {
             let found = match host::read_record(&mut input)? {
                 // 没有送回结束的一条就断了：远端出错或被结束。
                 None => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Some(Record::Unsearched(count)) => {
+                    self.run.budget.add_skipped(count);
+                    None
+                }
                 Some(Record::End { truncated, gave_up }) => {
                     if truncated {
                         self.run.budget.mark_truncated();

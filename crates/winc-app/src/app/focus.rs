@@ -33,6 +33,8 @@ pub enum Focus {
     Picker,
     /// 在文件中查找的对话框的查询输入框。
     SearchDialog,
+    /// 指定目录的路径输入框。
+    SearchDirectory,
     /// 在文件中查找的对话框的文件掩码输入框。
     SearchMask,
     /// 在文件中查找的对话框的「排除」输入框。

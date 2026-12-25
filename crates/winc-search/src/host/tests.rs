@@ -25,6 +25,20 @@ fn request(mode: Mode) -> Request {
 }
 
 #[test]
+fn shallow_request_and_unsearched_count_round_trip() {
+    for ignored in [false, true] {
+        let request = request(Mode::Shallow { ignored });
+        assert_eq!(Request::decode(&request.encode()).unwrap(), request);
+    }
+    let mut bytes = Vec::new();
+    write_record(&mut bytes, &Record::Unsearched(17)).unwrap();
+    assert_eq!(
+        read_record(&mut bytes.as_slice()).unwrap(),
+        Some(Record::Unsearched(17))
+    );
+}
+
+#[test]
 fn malformed_data_is_rejected() {
     let encoded = request(Mode::Files).encode();
     assert!(Request::decode(&encoded[..encoded.len() - 1]).is_err());
