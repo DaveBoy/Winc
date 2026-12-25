@@ -39,8 +39,15 @@ const COLOR_KEYS: [&str; 11] = [
 ];
 /// `colors.gutter` 的键：普通行、光标所在行的行号。
 const GUTTER_KEYS: [&str; 2] = ["normal", "current"];
-/// `colors.search` 的键：普通匹配、当前匹配、概览标尺。
-const SEARCH_KEYS: [&str; 4] = ["match", "current", "ruler", "resultMatch"];
+/// `colors.search` 的键：普通匹配、当前匹配、概览标尺、列表命中、选中词的其他出现及其标尺。
+const SEARCH_KEYS: [&str; 6] = [
+    "match",
+    "current",
+    "ruler",
+    "resultMatch",
+    "occurrence",
+    "rulerOccurrence",
+];
 /// `colors.git` 的键。
 const GIT_KEYS: [&str; 5] = ["modified", "added", "deleted", "conflict", "untracked"];
 /// `colors.diff` 的键：修改、新增、删除。
@@ -157,6 +164,8 @@ pub(super) fn parse_theme(id: &str, text: &str) -> Result<(UserTheme, Vec<String
     palette.search_current = search[1].unwrap_or(palette.search_current);
     palette.search_ruler = search[2].unwrap_or(palette.search_ruler);
     palette.search_result = search[3].unwrap_or(palette.search_result);
+    palette.occurrence = search[4].unwrap_or(palette.occurrence);
+    palette.ruler_occurrence = search[5].unwrap_or(palette.ruler_occurrence);
     Ok((
         UserTheme {
             id: id.to_owned(),
@@ -277,6 +286,8 @@ pub(super) fn theme_file(name: &str, base: &str, tokens: &Tokens, palette: &Pale
         palette.search_current,
         palette.search_ruler,
         palette.search_result,
+        palette.occurrence,
+        palette.ruler_occurrence,
     ];
     let lines = SEARCH_KEYS
         .iter()
@@ -408,6 +419,50 @@ mod tests {
             assert!(problems.is_empty(), "{problems:?}");
             assert_eq!(theme.palette.selection, parse_color("#135790ab").unwrap());
             assert_eq!(theme.palette.search_current, default.search_current);
+        }
+    }
+
+    #[test]
+    fn occurrence_highlights_are_customizable_without_touching_selection_or_find() {
+        for (base, occurrence, ruler) in [
+            ("winc-day", "#2F6FED59", "#77889980"),
+            ("winc-night", "#6EA8FF66", "#8899AA59"),
+        ] {
+            let default = BuiltIn::by_id(base).unwrap().palette;
+            let text = format!(
+                r##"{{"base":"{base}","colors":{{"search":{{"occurrence":"{occurrence}","rulerOccurrence":"{ruler}"}}}}}}"##
+            );
+            let (theme, problems) = parse_theme("custom", &text).unwrap();
+            assert!(problems.is_empty(), "{problems:?}");
+            assert_eq!(theme.palette.occurrence, parse_color(occurrence).unwrap());
+            assert_eq!(theme.palette.ruler_occurrence, parse_color(ruler).unwrap());
+            assert_eq!(theme.palette.selection, default.selection);
+            assert_eq!(theme.palette.search_match, default.search_match);
+            assert_eq!(theme.palette.search_current, default.search_current);
+            let copy = theme_file("copy", theme.base, &theme.tokens, &theme.palette);
+            let (copy, problems) = parse_theme("copy", &copy).unwrap();
+            assert!(problems.is_empty(), "{problems:?}");
+            assert_eq!(copy.palette, theme.palette);
+        }
+    }
+
+    #[test]
+    fn default_occurrence_is_clearer_and_can_still_be_inherited() {
+        for base in ["winc-day", "winc-night"] {
+            let builtin = BuiltIn::by_id(base).unwrap();
+            assert!(
+                builtin.palette.occurrence.a >= 0.2,
+                "{base}: {}",
+                builtin.palette.occurrence.a
+            );
+            let (theme, problems) =
+                parse_theme("legacy", &format!(r#"{{"base":"{base}"}}"#)).unwrap();
+            assert!(problems.is_empty(), "{problems:?}");
+            assert_eq!(theme.palette.occurrence, builtin.palette.occurrence);
+            assert_eq!(
+                theme.palette.ruler_occurrence,
+                builtin.palette.ruler_occurrence
+            );
         }
     }
 

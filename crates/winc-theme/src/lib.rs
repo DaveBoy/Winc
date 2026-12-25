@@ -584,7 +584,9 @@ impl Palette {
                 Color::hex(0xF08C00).alpha(0.85)
             },
             match_brace: ink.alpha(if dark { 0.12 } else { 0.1 }),
-            occurrence: t.accent.alpha(if dark { 0.14 } else { 0.1 }),
+            // 光标处或选中的词在其他位置的底色：比原先用 accent 直接叠 0.14/0.1 更醒目，
+            // 与亮橙选区、黄色查找命中区分；可用 `colors.search.occurrence` 单独调整。
+            occurrence: t.accent.alpha(if dark { 0.32 } else { 0.24 }),
             scrollbar: ink.alpha(if dark { 0.16 } else { 0.18 }),
             ruler_occurrence: ink.alpha(if dark { 0.34 } else { 0.24 }),
             ruler_caret: ink.alpha(if dark { 0.55 } else { 0.45 }),
