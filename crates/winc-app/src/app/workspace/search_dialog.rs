@@ -1,6 +1,7 @@
 //! 搜索弹窗只编辑条件；结果列表、上下文和导出操作归停靠面板。
 mod dock;
 mod groups;
+pub(crate) mod history;
 pub(crate) use groups::ResultRow;
 pub(crate) mod preview;
 pub(crate) mod rows;
@@ -68,6 +69,11 @@ pub enum DialogPart {
     Stop,
     /// 查询输入框。
     Query,
+    /// 搜索词历史下拉及其条目操作。
+    History,
+    HistoryPick(usize),
+    HistoryRemove(usize),
+    HistoryClear,
     Directory,
     Browse,
     Recursive,
@@ -89,6 +95,8 @@ pub enum DialogPart {
     Row(usize),
     /// 文件分组的第一条命中索引。
     File(usize),
+    /// 一轮搜索的标题，0 为最新查询。
+    QueryHeader(usize),
     /// 其余部分（预览区）。
     Body,
     /// 边缘：横向、纵向各自是 -1（左、上）、0 或 1（右、下）。
@@ -134,6 +142,7 @@ pub(crate) struct DialogParts {
     /// 查询框、其中查询文字的区域、搜索选项开关和「过滤」。
     pub query_row: Rect,
     pub query: Rect,
+    pub history: Rect,
     pub search: Rect,
     pub options: [Rect; 3],
     pub mask_toggle: Rect,
@@ -156,6 +165,7 @@ pub struct SearchDialog {
     /// 拖动或改过大小后的位置；`None` 时在编辑区中居中。
     pub(crate) frame: Option<Rect>,
     pub(crate) query: crate::field::TextField,
+    pub(crate) history: history::History,
     /// 文件掩码：逗号分隔的 glob；显示时只搜索匹配的文件。
     pub(crate) mask: crate::field::TextField,
     /// 「排除」：逗号分隔的 glob，不搜索匹配的文件。
@@ -174,9 +184,12 @@ pub struct SearchDialog {
     /// 范围是「当前文件」时搜索的文档（未命名文档也支持）。
     pub(crate) file_doc: Option<DocumentId>,
     pub(crate) engine: ProjectSearch,
-    // 跳转时绑定文档版本；后续批次按路径插入，不能长存文件下标。
-    target: Option<(DocumentId, u64, PathBuf, usize, usize)>,
-    target_index: Option<usize>,
+    /// 最近查询的独立列表，旧轮次由 `queries` 冻结保存。
+    current_places: Option<Places>,
+    current_lens: Vec<usize>,
+    queries: Vec<groups::QuerySnapshot>,
+    current_folded: bool,
+    selected_query: Option<usize>,
     pub(crate) case_sensitive: bool,
     pub(crate) whole_word: bool,
     pub(crate) regex: bool,
@@ -198,8 +211,6 @@ pub struct SearchDialog {
     pub(crate) rows: rows::RowStates,
     /// 新的搜索还没有结果，列出的仍是上一次的结果（淡色显示）。
     pub(crate) stale: bool,
-    /// 上一次的结果换成新的结果时回到第一条。
-    reset_pending: bool,
     /// 面板里有「搜索」标签，列出查找结果。
     pub(crate) docked: bool,
     /// 列出的不是查找结果，而是从位置浮窗放进面板的书签、用法或定义（见
@@ -264,14 +275,8 @@ impl SearchDialog {
 /// 辅助栏的「搜索」标签中各部件的位置。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DockParts {
-    /// 顶部一行，与快速打开的输入行相同：放大镜、查询，右端是结果统计、搜索选项和导出按钮；
-    /// `query` 是查询文字最多能占的区域。
+    /// 仅固定位置标签保留摘要、导出和预览；搜索的摘要随列表滚动。
     pub summary: Rect,
-    pub query: Rect,
-    /// 搜索选项左边的「停止搜索」，没有搜索在进行时宽度为 0。
-    pub stop: Rect,
-    pub options: [Rect; 3],
-    pub actions_divider: Rect,
     pub copy_all: Rect,
     pub open_in_editor: Rect,
     /// 结果列表，按快速打开面板的行排布。
@@ -392,6 +397,7 @@ impl App {
             .or_else(|| self.editor.root());
         let d = &mut self.search_dialog;
         d.open = true;
+        d.history = Default::default();
         d.form_error = None;
         if d.directory.text().is_empty()
             && let Some(dir) = dir
@@ -475,6 +481,10 @@ impl App {
     /// 对话框中按 `Esc`：关闭对话框。Vim 模式中先进入普通模式，在结果中移动（见
     /// [`SearchDialog::vim_normal`]），普通模式中再按一次才关闭。
     pub(in crate::app) fn search_dialog_escape(&mut self) {
+        if self.search_dialog.history.open {
+            self.search_dialog.history.open = false;
+            return self.request_redraw();
+        }
         if self.vim.is_some() && !self.search_dialog_normal() {
             self.search_dialog.vim_normal = true;
             self.request_redraw();
@@ -486,9 +496,7 @@ impl App {
     /// 关闭对话框，焦点回到编辑区。
     pub(in crate::app) fn close_search_dialog(&mut self) {
         self.search_dialog.open = false;
-        self.search_dialog.query.remember();
-        let query = self.search_dialog.query.text().to_owned();
-        self.record_search_history(&query);
+        self.search_dialog.history = Default::default();
         if matches!(
             self.focus,
             Focus::SearchDialog | Focus::SearchDirectory | Focus::SearchMask | Focus::SearchExclude
@@ -501,6 +509,7 @@ impl App {
     /// 所有表单编辑都只改变草稿，不干预正在执行或已完成的查询。
     pub(in crate::app) fn search_dialog_changed(&mut self) {
         self.search_dialog.form_error = None;
+        self.search_dialog.history.open = false;
         self.request_redraw();
     }
 
@@ -543,6 +552,8 @@ impl App {
         d.mask.remember();
         d.exclude.remember();
         d.directory.remember();
+        let query = d.query.text().to_owned();
+        self.record_search_history(&query);
         // 提交时只移动搜索标签，终端及其他辅助标签保留各自的布局。
         self.move_aux_tab(crate::app::AuxTab::Result(None), false);
         self.dock_search_results();
@@ -579,6 +590,7 @@ impl App {
             };
             let dirty = self.dirty_ropes();
             self.list_results();
+            self.archive_search_dialog();
             let d = &mut self.search_dialog;
             d.engine.set_extra_folders(extra);
             d.engine
@@ -601,6 +613,7 @@ impl App {
                 docs
             };
             self.list_results();
+            self.archive_search_dialog();
             let engine = &mut self.search_dialog.engine;
             engine.set_extra_folders(Vec::new());
             engine.start_in_documents(self.editor.root(), &query, docs, wake);
@@ -635,8 +648,6 @@ impl App {
     fn sync_search_dialog(&mut self, reset: bool) {
         let d = &mut self.search_dialog;
         if reset {
-            d.target = None;
-            d.target_index = None;
             d.preview.forget();
         }
         if d.pinned.is_some() {
@@ -647,33 +658,33 @@ impl App {
             return;
         }
         d.version = Some(version);
-        d.target_index = d.target.as_ref().and_then(|(_, _, path, _, _)| {
-            d.engine.results.iter().position(|file| file.path == *path)
-        });
-        // 新的搜索还没有结果时留着上一次的结果，避免列表先变空再出现。
-        let waiting = d.engine.is_running() && d.engine.results.is_empty();
-        if waiting && !d.hits.is_empty() {
-            d.stale = true;
-            d.reset_pending |= reset;
-            return self.request_redraw();
-        }
-        let reset = std::mem::take(&mut d.reset_pending) || reset;
         let previous_row = d.selected_row();
         d.stale = false;
+        let previous_count = if d.current_folded {
+            0
+        } else {
+            d.current_lens.len()
+        };
+        let old_index = d
+            .selected
+            .checked_sub(previous_count)
+            .filter(|_| d.picked && !reset);
         let picked = (d.places.as_ref())
-            .filter(|_| d.picked && !reset)
+            .filter(|_| d.picked && !reset && old_index.is_none())
             .and_then(|places| places.items.get(d.selected))
             .map(|place| (place.path.clone(), place.line, place.col));
         // 一次搜索中只会插入新的文件，已列出的文件的条目移过来，不重新生成。
-        let mut listed = (d.places.take())
+        d.split_queries();
+        let mut listed = (d.current_places.take())
             .filter(|_| !reset)
             .map_or_else(Vec::new, |places| places.items)
             .into_iter()
             .peekable();
         let mut items = Vec::new();
-        d.lens.clear();
+        d.current_lens.clear();
         for file in &d.engine.results {
-            d.lens.extend(file.matches.iter().map(|m| m.cols.len()));
+            d.current_lens
+                .extend(file.matches.iter().map(|m| m.cols.len()));
             if listed
                 .peek()
                 .is_some_and(|p| p.path == file.path && p.relative == file.relative)
@@ -695,16 +706,23 @@ impl App {
                 });
             }
         }
-        let kept = picked.and_then(|(path, line, col)| {
-            (items.iter()).position(|p| p.line == line && p.col == col && p.path == path)
-        });
-        d.hits = (0..items.len()).collect();
         let query = d.engine.query().map_or("", |q| q.text.as_str());
-        d.places = Some(Places::search(query.to_owned(), items));
-        if reset {
-            d.groups = Default::default();
-        }
-        d.groups.rebuild(&d.engine);
+        d.current_places = Some(Places::search(query.to_owned(), items));
+        d.rebuild_queries();
+        let current_count = if d.current_folded {
+            0
+        } else {
+            d.current_lens.len()
+        };
+        let kept = old_index.map(|i| current_count + i).or_else(|| {
+            picked.and_then(|(path, line, col)| {
+                d.places
+                    .as_ref()?
+                    .items
+                    .iter()
+                    .position(|p| p.line == line && p.col == col && p.path == path)
+            })
+        });
         if reset {
             d.selected = 0;
             d.picked = false;
@@ -728,6 +746,9 @@ impl App {
         if d.stale {
             return;
         }
+        if let Some(DialogPart::QueryHeader(index)) = d.row_part(d.selected_row()) {
+            return self.toggle_query_group(index);
+        }
         if d.header_selected() {
             return self.toggle_result_group(d.selected);
         }
@@ -739,14 +760,23 @@ impl App {
         if let Some(pinned) = d.pinned_bookmarks {
             return self.open_bookmark(pinned.first, &path, line);
         }
-        let search = d.pinned.is_none();
-        let destination = path.clone();
+        // 命中可能来自旧查询。只携带当前行的预览片段，异步加载完成时不再索引新查询。
+        let expected = d.pinned.is_none().then(|| {
+            place.marks.first().map_or_else(String::new, |mark| {
+                place
+                    .preview
+                    .chars()
+                    .skip(mark.start)
+                    .take(mark.len())
+                    .collect()
+            })
+        });
         let jump = move |app: &mut App| {
-            if !search {
+            let Some(expected) = expected else {
                 return app.jump_to(line, col, len);
-            }
+            };
             app.set_focus(Focus::Editor);
-            app.when_loaded(move |app| app.jump_search_hit(destination, line, col, len));
+            app.when_loaded(move |app| app.jump_search_hit(&expected, line, col, len));
         };
         if self.search_dialog.open {
             self.close_search_dialog();
@@ -763,27 +793,14 @@ impl App {
         self.open_path_then(&path, jump);
     }
 
-    fn jump_search_hit(&mut self, path: PathBuf, line: usize, col: usize, len: usize) {
+    fn jump_search_hit(&mut self, expected: &str, line: usize, col: usize, len: usize) {
         let Some(doc) = self.editor.active() else {
-            return;
-        };
-        let d = &mut self.search_dialog;
-        let Some(index) = d.engine.results.iter().position(|file| file.path == path) else {
-            return;
-        };
-        let matches = &d.engine.results[index].matches;
-        let at = matches.partition_point(|m| (m.line, m.cols.start) < (line, col));
-        let Some(hit) = matches
-            .get(at)
-            .filter(|m| m.line == line && m.cols.start == col && m.cols.len() == len)
-        else {
             return;
         };
         let text = doc.text();
         // 只校验预览里的命中片段，不提取整个超长行或多 MiB 正则命中。
         let valid = line < text.line_count() && {
             let span = text.line_span(line);
-            let expected = &hit.preview[hit.highlight.clone()];
             let n = expected.chars().count();
             col <= span.len()
                 && span.start + col + len <= text.end_pos()
@@ -797,44 +814,13 @@ impl App {
         if !valid {
             return self.flash(winc_i18n::t!("workspace-search-outdated"));
         }
-        d.target = Some((doc.id, doc.revision, path, line, col));
-        d.target_index = Some(index);
+        // 使用普通选区，用户移动光标或重选后不再保留额外的搜索底色。
         self.go_to(line, col, len);
     }
 
-    /// 只检查可见行的命中；文件内容变化后不再使用旧列号。
-    pub(crate) fn log_marks(
-        &self,
-        doc: &winc_editor::Document,
-        line: usize,
-    ) -> Option<(&[winc_editor::LineMatch], Option<usize>)> {
-        let d = &self.search_dialog;
-        let (id, revision, _, current, col) = d.target.as_ref()?;
-        if !d.docked || *id != doc.id || *revision != doc.revision {
-            return None;
-        }
-        let all = &d.engine.results.get(d.target_index?)?.matches;
-        let rest = &all[all.partition_point(|m| m.line < line)..];
-        Some((
-            &rest[..rest.partition_point(|m| m.line == line)],
-            (*current == line).then_some(*col),
-        ))
-    }
-
-    /// 焦点在辅助栏的「搜索」标签里：结果列表，或对话框关着时的查询。
+    /// 辅助栏的搜索内容为只读列表。
     pub(in crate::app) fn focus_in_docked_search(&self) -> bool {
-        match self.focus {
-            Focus::SearchDock => true,
-            Focus::SearchDialog | Focus::SearchMask | Focus::SearchExclude => {
-                !self.search_dialog.open
-            }
-            _ => false,
-        }
-    }
-
-    /// 辅助栏中的查询框有焦点（对话框关着，焦点在查询中）。
-    pub(crate) fn docked_query_focused(&self) -> bool {
-        self.focus == Focus::SearchDialog && !self.search_dialog.open && self.docked_search_shown()
+        self.focus == Focus::SearchDock
     }
 
     /// 选中第 `index` 条并滚动到可见；超出范围时停在两端。
@@ -848,6 +834,7 @@ impl App {
             .docked_parts()
             .map_or(f32::INFINITY, |dock| dock.list.list.h);
         let d = &mut self.search_dialog;
+        d.selected_query = None;
         d.picked |= index != d.selected;
         d.selected = index;
         let top = d.selected_row() as f32 * PICKER_ROW;
@@ -1018,11 +1005,12 @@ impl App {
         let regex = square(mask_toggle.x - BUTTON_GAP);
         let word = square(regex.x - BUTTON_GAP);
         let case = square(word.x - BUTTON_GAP);
+        let history = square(case.x - BUTTON_GAP);
         let text_x = card.x + TEXT_X;
         let query = Rect::new(
             text_x,
             query_row.y,
-            (case.x - 8.0 - text_x).max(0.0),
+            (history.x - 8.0 - text_x).max(0.0),
             FIELD_H,
         );
         let (directory, browse, recursive) = if d.scope == SearchScope::Directory {
@@ -1062,6 +1050,7 @@ impl App {
             scopes,
             query_row,
             query,
+            history,
             search,
             options: [case, word, regex],
             mask_toggle,
@@ -1088,6 +1077,9 @@ impl App {
             return None;
         }
         let parts = self.search_dialog_parts();
+        if let Some(part) = self.search_dialog_history_part_at(x, y, &parts) {
+            return Some(part);
+        }
         let card = parts.card;
         let grow = Rect::new(
             card.x - EDGE,
@@ -1119,6 +1111,9 @@ impl App {
         }
         if parts.search.contains(x, y) {
             return Some(DialogPart::Search);
+        }
+        if parts.history.contains(x, y) {
+            return Some(DialogPart::History);
         }
         if let Some(i) = parts.options.iter().position(|r| r.contains(x, y)) {
             return Some(DialogPart::Option(i));
@@ -1205,8 +1200,13 @@ impl App {
     pub(in crate::app) fn press_search_dialog(&mut self, part: DialogPart, x: f32, y: f32) {
         let rect = self.search_dialog_rect();
         match part {
+            DialogPart::History => return self.toggle_search_dialog_history(),
+            DialogPart::HistoryPick(index) => return self.pick_dialog_history(index),
+            DialogPart::HistoryRemove(index) => return self.remove_dialog_history(index),
+            DialogPart::HistoryClear => return self.clear_dialog_history(),
             DialogPart::Search => return self.submit_search_dialog(),
             DialogPart::File(_)
+            | DialogPart::QueryHeader(_)
             | DialogPart::Row(_)
             | DialogPart::CopyAll
             | DialogPart::OpenInEditor => return,

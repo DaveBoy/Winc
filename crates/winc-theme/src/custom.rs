@@ -399,6 +399,19 @@ mod tests {
     }
 
     #[test]
+    fn active_selection_can_be_customized_independently_of_find_highlights() {
+        for (base, expected) in [("winc-day", "#FF9800D6"), ("winc-night", "#ED730094")] {
+            let default = BuiltIn::by_id(base).unwrap().palette;
+            assert_eq!(default.selection, parse_color(expected).unwrap());
+            let text = format!(r##"{{"base":"{base}","colors":{{"selection":"#135790ab"}}}}"##);
+            let (theme, problems) = parse_theme("custom", &text).unwrap();
+            assert!(problems.is_empty(), "{problems:?}");
+            assert_eq!(theme.palette.selection, parse_color("#135790ab").unwrap());
+            assert_eq!(theme.palette.search_current, default.search_current);
+        }
+    }
+
+    #[test]
     fn search_overrides_preserve_alpha_when_copied() {
         let text = r##"{"colors":{"search":{"match":"#1234","current":"#fedcba80","ruler":"#abc","resultMatch":"#ffe066"}}}"##;
         let (theme, problems) = parse_theme("custom", text).unwrap();

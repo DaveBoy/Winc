@@ -10,6 +10,7 @@ impl App {
     ///
     /// 左键按在按钮上时先不执行，留到松开（见 [`App::release_button`]）。
     pub(in crate::app) fn on_mouse_down(&mut self, button: MouseButton) {
+        self.dismiss_dialog_history_at(self.pointer.mouse.0, self.pointer.mouse.1);
         // 按住修饰键点击不算单按修饰键。
         self.input.taps = Default::default();
         self.dismiss_tooltip();
@@ -945,6 +946,9 @@ impl App {
                 }
                 match hit {
                     HeaderHit::AuxTab(tab) => {
+                        if tab == crate::app::AuxTab::Result(None) {
+                            self.restore_search_panel();
+                        }
                         self.show_aux_tab(tab);
                         self.pointer.drag = Drag::AuxTab {
                             tab,
@@ -987,6 +991,13 @@ impl App {
                         self.toggle_terminal_maximized_dock(dock);
                     }
                     HeaderHit::Split => self.split_terminal(None),
+                    HeaderHit::Hide
+                        if self.search_results_in_dock(
+                            self.terminal.group_dock(self.terminal.group_at),
+                        ) =>
+                    {
+                        self.toggle_search_panel_minimized()
+                    }
                     HeaderHit::Hide => self.collapse_terminal_dock(),
                     HeaderHit::Editor => self.move_terminal_to_editor(),
                     HeaderHit::Panel => self.move_terminal_to_panel(),

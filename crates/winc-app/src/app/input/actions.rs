@@ -305,10 +305,7 @@ impl App {
                 self.set_focus(Focus::GlobalQuery);
                 self.run_field_action(SelectAll);
             }
-            SelectAll if self.focus == Focus::SearchDock => {
-                self.set_focus(Focus::SearchDialog);
-                self.run_field_action(SelectAll);
-            }
+            SelectAll if self.focus == Focus::SearchDock => {}
             SelectAll if matches!(self.focus, Focus::Outline | Focus::Settings | Focus::Debug) => {}
             SelectAll if self.markdown_focused() => self.markdown_select_all(),
             SelectAll if self.table_focused() => self.table_select_all(),

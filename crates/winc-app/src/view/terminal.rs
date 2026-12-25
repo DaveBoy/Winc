@@ -747,6 +747,11 @@ fn draw_sticky(
 
 /// 终端工具栏：横向模式左侧为标签，竖向模式左侧为运行配置；面板操作固定在右侧。
 fn draw_header(app: &mut App, frame: &mut Frame<'_>, card: Rect) {
+    let dock = app.terminal.group_dock(app.terminal.group_at);
+    if app.search_results_in_dock(dock) && app.aux_tab_shown_in_group(app.terminal.group_at) {
+        draw_search_result_header(app, frame, card, dock);
+        return;
+    }
     app.note_stop_button();
     let palette = std::sync::Arc::clone(&app.palette);
     let p = &*palette;
@@ -973,6 +978,63 @@ fn draw_header(app: &mut App, frame: &mut Frame<'_>, card: Rect) {
         draw_run_buttons(app, frame, run, header, &mut hits);
     }
     app.hits.terminal = hits;
+}
+
+/// 搜索结果只显示最大化、最小化和关闭；点击标题可从最小化状态展开。
+fn draw_search_result_header(app: &mut App, frame: &mut Frame<'_>, card: Rect, dock: Dock) {
+    let p = &*app.palette;
+    let header = Rect::new(card.x, card.y, card.w, header_height(card));
+    let y = header.y + (header.h - BUTTON) / 2.0;
+    let close = Rect::new(header.right() - BUTTONS_END - BUTTON, y, BUTTON, BUTTON);
+    let minimize = Rect::new(close.x - BUTTON - TAB_GAP, y, BUTTON, BUTTON);
+    let maximize = Rect::new(minimize.x - BUTTON - TAB_GAP, y, BUTTON, BUTTON);
+    let label = Rect::new(
+        header.x + 12.0,
+        header.y,
+        (maximize.x - header.x - 24.0).max(0.0),
+        header.h,
+    );
+    let tab = crate::app::AuxTab::Result(None);
+    let name = t!("workspace-search-dock-tab");
+    let name = ellipsize(frame, name, app.fonts.ui, label.w);
+    ui_text(frame, app, label.x, label, &name, p.text, label);
+    let entries = [
+        (maximize, HeaderHit::Maximize),
+        (minimize, HeaderHit::Hide),
+        (close, HeaderHit::AuxClose(tab)),
+    ];
+    for (rect, hit) in entries {
+        draw_button(
+            frame,
+            p,
+            rect,
+            header,
+            app.pointer.hover == Hover::TerminalHeader(hit),
+            false,
+        );
+    }
+    if app.terminal.dock(dock).maximized {
+        icons::shrink(frame, center(maximize), p.text_muted, header);
+    } else {
+        icons::expand(frame, center(maximize), p.text_muted, header);
+    }
+    if app.search_panel_minimized() {
+        icons::chevron(
+            frame,
+            center(minimize),
+            8.0,
+            icons::Direction::Up,
+            p.text_muted,
+            header,
+        );
+    } else {
+        icons::minimize(frame, center(minimize), 10.0, p.text_muted, header);
+    }
+    icons::close(frame, center(close), 7.0, p.text_muted, header);
+    app.hits.terminal = entries
+        .into_iter()
+        .chain(std::iter::once((label, HeaderHit::AuxTab(tab))))
+        .collect();
 }
 
 /// 配置名按钮最宽多少（逻辑像素），约容纳 8 个汉字；更长的名字截短。

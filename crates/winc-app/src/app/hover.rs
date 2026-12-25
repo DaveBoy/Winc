@@ -190,6 +190,7 @@ impl Hover {
                         | terminal::HeaderHit::ShellMenu
                         | terminal::HeaderHit::Find(_)
                         | terminal::HeaderHit::Hide
+                        | terminal::HeaderHit::AuxClose(crate::app::AuxTab::Result(None))
                         | terminal::HeaderHit::Run(_),
                 )
                 | Hover::Status(

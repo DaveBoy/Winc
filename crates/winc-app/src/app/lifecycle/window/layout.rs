@@ -352,9 +352,27 @@ impl App {
         for dock in [right, right.opposite()] {
             let (shown, on_right) = self.dock_shown(dock);
             let full = self.terminal.fullscreen_dock();
+            let search = self.search_results_in_dock(dock);
+            let search_minimized = search && self.terminal.dock(dock).search_minimized;
+            let column = if search {
+                let y = column.y + self.layout.top_bar.h + ISLAND_GAP;
+                Rect::new(column.x, y, column.w, (column.bottom() - y).max(0.0))
+            } else {
+                column
+            };
             let (card, divider) = if shown > 0.0 && full.is_none_or(|full| full == dock) {
                 self.layout.column = column;
-                self.place_terminal_dock(column, shown, on_right, self.terminal.dock(dock).fill())
+                if search_minimized {
+                    self.place_minimized_search()
+                } else {
+                    self.place_terminal_dock(
+                        column,
+                        shown,
+                        on_right,
+                        self.terminal.dock(dock).fill(),
+                        search,
+                    )
+                }
             } else {
                 (Rect::default(), Rect::default())
             };
@@ -371,6 +389,20 @@ impl App {
         }
     }
 
+    /// 最小化搜索结果占用一行，标题栏始终可点，不覆盖窗口控制按钮。
+    fn place_minimized_search(&mut self) -> (Rect, Rect) {
+        let l = &mut self.layout;
+        let height = terminal::HEADER.min(l.editor.h.max(0.0));
+        let bottom = l.editor.bottom();
+        for rect in [&mut l.editor, &mut l.gutter, &mut l.text] {
+            rect.h = (rect.h - height - ISLAND_GAP).max(0.0);
+        }
+        (
+            Rect::new(l.editor.x, bottom - height, l.editor.w, height),
+            Rect::default(),
+        )
+    }
+
     /// 按露出比例和最大化进度划出面板的卡片与可拖动的间距。
     fn place_terminal_dock(
         &mut self,
@@ -378,10 +410,11 @@ impl App {
         shown: f32,
         right: bool,
         full: f32,
+        search: bool,
     ) -> (Rect, Rect) {
         if full >= 1.0 {
             return (
-                self.place_full_terminal(column, shown, right),
+                self.place_full_terminal(column, shown, right, search),
                 Rect::default(),
             );
         }
@@ -449,7 +482,7 @@ impl App {
     ///
     /// 打开、收起的动画里面板整个从窗口边上滑进滑出（下面的滑到状态栏后面，右边的滑出窗口），
     /// 这时编辑区仍然显示在它后面。
-    fn place_full_terminal(&mut self, column: Rect, shown: f32, right: bool) -> Rect {
+    fn place_full_terminal(&mut self, column: Rect, shown: f32, right: bool, search: bool) -> Rect {
         let l = &mut self.layout;
         let slide = 1.0 - shown;
         let card = if right {
@@ -462,14 +495,11 @@ impl App {
         if shown < 1.0 {
             return card;
         }
-        for rect in [
-            &mut l.top_bar,
-            &mut l.tabs,
-            &mut l.editor,
-            &mut l.gutter,
-            &mut l.text,
-        ] {
+        for rect in [&mut l.tabs, &mut l.editor, &mut l.gutter, &mut l.text] {
             rect.w = 0.0;
+        }
+        if !search {
+            l.top_bar.w = 0.0;
         }
         l.search = Rect::default();
         card

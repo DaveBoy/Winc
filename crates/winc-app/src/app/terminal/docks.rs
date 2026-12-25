@@ -32,6 +32,8 @@ pub(crate) struct DockState {
     pub open: bool,
     /// 最大化（⌘⇧↩）：面板铺满编辑区一栏，编辑区和另一侧面板不占地方。随现场保存。
     pub maximized: bool,
+    /// 搜索结果最小化时只保留底部标题栏，不关闭结果标签。
+    pub search_minimized: bool,
     /// 出现、收起、换位置的动画。
     pub motion: Option<PanelMotion>,
     /// 最大化、还原的过渡：面板在平常的大小和整栏之间伸缩。
@@ -69,6 +71,43 @@ impl DockState {
 }
 
 impl App {
+    /// 此停靠面板正在显示普通搜索结果。
+    pub(crate) fn search_results_in_dock(&self, dock: Dock) -> bool {
+        let d = &self.search_dialog;
+        d.docked
+            && d.pinned.is_none()
+            && d.in_panel
+            && self.aux_tab_dock(crate::app::AuxTab::Result(None)) == dock
+    }
+
+    /// 当前搜索结果是否最小化为标题栏。
+    pub(crate) fn search_panel_minimized(&self) -> bool {
+        let dock = self.aux_tab_dock(crate::app::AuxTab::Result(None));
+        self.terminal.dock(dock).search_minimized
+    }
+
+    /// 搜索重新提交或点击底部搜索标题时恢复原来的面板高度。
+    pub(in crate::app) fn restore_search_panel(&mut self) {
+        let dock = self.aux_tab_dock(crate::app::AuxTab::Result(None));
+        self.terminal.dock_mut(dock).search_minimized = false;
+    }
+
+    /// 搜索结果最小化后保留可展开的标题栏和全部结果。
+    pub(in crate::app) fn toggle_search_panel_minimized(&mut self) {
+        let dock = self.aux_tab_dock(crate::app::AuxTab::Result(None));
+        let minimized = !self.terminal.dock(dock).search_minimized;
+        let state = self.terminal.dock_mut(dock);
+        state.search_minimized = minimized;
+        state.maximized = false;
+        state.grow = None;
+        state.motion = None;
+        if minimized && self.focus_in_docked_search() {
+            self.set_focus(Focus::Editor);
+        }
+        self.relayout();
+        self.request_redraw();
+    }
+
     /// 更新停靠面板 `dock` 的卡片目标底色并返回当前帧用于绘制的插值底色；`target` 为 `None`
     /// 表示面板不可见，清除状态。目标底色变化时启动 160 ms 的平滑过渡。
     pub(crate) fn terminal_dock_bg(
@@ -254,6 +293,9 @@ impl App {
     ///
     /// 只改面板，不新建、不关标签。
     pub(in crate::app) fn set_dock_open(&mut self, dock: Dock, open: bool) {
+        if !open {
+            self.terminal.dock_mut(dock).search_minimized = false;
+        }
         if open == self.terminal.dock(dock).open {
             return;
         }
@@ -379,6 +421,7 @@ impl App {
             self.set_dock_open(dock, false);
             let state = self.terminal.dock_mut(dock);
             state.maximized = false;
+            state.search_minimized = false;
             state.grow = None;
             if !animate {
                 state.motion = None;
@@ -461,6 +504,7 @@ impl App {
 
     /// 最大化或还原指定面板 `dock`。
     pub(in crate::app) fn toggle_terminal_maximized_dock(&mut self, dock: Dock) {
+        self.terminal.dock_mut(dock).search_minimized = false;
         if !self.terminal.dock(dock).open {
             if dock == Dock::Primary {
                 self.terminal.primary.maximized = true;
@@ -506,6 +550,7 @@ impl App {
     /// 上一段过渡还没走完时（例如拖动时吸附又松开）从当前的位置往回走。
     pub(in crate::app) fn set_terminal_maximized(&mut self, dock: Dock, maximized: bool) {
         if maximized {
+            self.terminal.dock_mut(dock).search_minimized = false;
             self.reveal_terminal_dock(dock);
         } else if self.focus == Focus::Debug {
             self.set_focus(Focus::Editor);

@@ -2,6 +2,7 @@
   "name": "日志 · 日间",
   "base": "winc-day",
   "colors": {
+    "selection": "#FF9800D6",
     "search": { "match": "#FFEB3BA8", "current": "#FF9800D6", "resultMatch": "#FFE066C7", "ruler": "#F08C00D9" }
   }
 }

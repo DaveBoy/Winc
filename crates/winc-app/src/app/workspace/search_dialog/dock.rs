@@ -31,6 +31,7 @@ impl App {
     fn reveal_result_tab(&mut self) {
         let dock = self.aux_tab_dock(crate::app::AuxTab::Result(self.search_dialog.pinned));
         self.yield_aux_panel(dock);
+        self.restore_search_panel();
         self.reveal_aux_panel(dock);
         self.search_dialog.in_panel = true;
         self.set_focus(Focus::SearchDock);
@@ -168,7 +169,11 @@ impl App {
     pub(in crate::app) fn close_result_tab(&mut self, tab: ResultTab) {
         let shown = self.docked_search_shown() && self.search_dialog.pinned == tab;
         match tab {
-            None => self.search_dialog.docked = false,
+            None => {
+                self.restore_search_panel();
+                self.search_dialog.clear_query_results();
+                self.search_dialog.docked = false;
+            }
             Some(kind) => {
                 if self.search_dialog.pinned == Some(kind) {
                     self.list_results();
@@ -180,7 +185,7 @@ impl App {
         if shown {
             self.search_dialog.in_panel = false;
         }
-        if shown && !self.search_dialog.open {
+        if shown && (tab.is_none() || !self.search_dialog.open) {
             return self.after_aux_tab_closed(dock);
         }
         if shown || !self.has_aux_tabs_in(dock) {
@@ -210,66 +215,64 @@ impl App {
 
     /// 返回面板中结果标签各部件的位置；没有显示时返回 `None`。
     pub(crate) fn docked_parts(&self) -> Option<DockParts> {
-        if !self.docked_search_shown() {
+        if !self.docked_search_shown() || self.search_panel_minimized() {
             return None;
         }
         let card = self.results_card();
         let top = card.y + crate::app::terminal::header_height(card);
         let body = Rect::new(card.x, top, card.w, (card.bottom() - top).max(0.0));
-        use crate::app::{PICKER_PAD, PICKER_TEXT_X};
-        use winc_theme::{BAR_HEIGHT, BUTTON_GAP, BUTTON_SMALL};
-        let summary = Rect::new(body.x, body.y, body.w, BAR_HEIGHT);
-        let side = BUTTON_SMALL;
-        let square = |right: f32| {
-            let y = summary.y + (summary.h - side) / 2.0;
-            Rect::new(right - side, y, side, side)
-        };
-        let open_in_editor = square(summary.right() - 12.0);
-        let copy_all = square(open_in_editor.x - BUTTON_GAP);
-        let actions_divider = Rect::new(
-            copy_all.x - 6.0,
-            summary.y + (summary.h - 14.0) / 2.0,
-            1.0,
-            14.0,
+        use crate::app::PICKER_PAD;
+        use winc_theme::BAR_HEIGHT;
+        let pinned = self.search_dialog.pinned.is_some();
+        let summary = Rect::new(
+            body.x,
+            body.y,
+            body.w,
+            if pinned { BAR_HEIGHT } else { 0.0 },
         );
-        let regex = square(actions_divider.x - 6.0);
-        let word = square(regex.x - BUTTON_GAP);
-        let case = square(word.x - BUTTON_GAP);
-        let x = body.x + PICKER_TEXT_X;
-        let d = &self.search_dialog;
-        let stop = if d.pinned.is_none() && d.engine.is_running() {
-            square(case.x - BUTTON_GAP)
+        let (copy_all, open_in_editor) = if pinned {
+            let side = winc_theme::BUTTON_SMALL;
+            let x = summary.right() - 12.0 - side;
+            let y = summary.y + (summary.h - side) / 2.0;
+            (
+                Rect::new(x - side - winc_theme::BUTTON_GAP, y, side, side),
+                Rect::new(x, y, side, side),
+            )
         } else {
-            Rect::new(case.x, summary.y, 0.0, 0.0)
+            (Rect::default(), Rect::default())
         };
-        let query = Rect::new(x, summary.y, (stop.x - 12.0 - x).max(0.0), summary.h);
-        let split = (body.x + body.w * 0.55).round();
-        // 列表放整数行，第一行与预览的第一行齐平。
+        // 每次查询的只读摘要是列表首行，不再额外占一行输入框。
         let top = summary.bottom();
+        let width = if pinned {
+            (body.w * 0.55).round()
+        } else {
+            body.w
+        };
+        let preview = Rect::new(
+            body.x + width,
+            top,
+            body.w - width,
+            (body.bottom() - top).max(0.0),
+        );
         let room = (body.bottom() - top - 2.0 * PICKER_PAD).max(0.0);
         let rows = (room / PICKER_ROW).floor().max(1.0);
         let list = PickerParts {
             bar: summary,
             actions: Rect::new(body.x, top, 0.0, 0.0),
-            list: Rect::new(body.x, top + PICKER_PAD, split - body.x, rows * PICKER_ROW),
+            list: Rect::new(
+                body.x,
+                top + PICKER_PAD,
+                width,
+                (rows * PICKER_ROW).min(room),
+            ),
             footer: Rect::new(body.x, body.bottom(), 0.0, 0.0),
         };
-        let preview = Rect::new(
-            split,
-            top,
-            body.right() - split,
-            (body.bottom() - top).max(0.0),
-        );
         Some(DockParts {
             summary,
-            query,
-            stop,
-            options: [case, word, regex],
-            actions_divider,
             copy_all,
             open_in_editor,
-            list,
             preview,
+            list,
         })
     }
 
@@ -284,29 +287,13 @@ impl App {
         if !card.contains(x, y) || y < dock.summary.y {
             return None;
         }
-        if dock.open_in_editor.contains(x, y) {
-            return Some(DialogPart::OpenInEditor);
-        }
-        if dock.copy_all.contains(x, y) {
-            return Some(DialogPart::CopyAll);
-        }
-        if dock.stop.contains(x, y) {
-            return Some(DialogPart::Stop);
-        }
-        let searching = self.search_dialog.pinned.is_none();
-        if searching && x < dock.query.x && dock.summary.contains(x, y) {
-            return Some(DialogPart::Search);
-        }
-        if let Some(i) = (dock.options.iter().position(|r| r.contains(x, y))).filter(|_| searching)
-        {
-            return Some(DialogPart::Option(i));
-        }
-        if dock.summary.contains(x, y) {
-            return Some(if searching {
-                DialogPart::Query
-            } else {
-                DialogPart::Body
-            });
+        if self.search_dialog.pinned.is_some() {
+            if dock.copy_all.contains(x, y) {
+                return Some(DialogPart::CopyAll);
+            }
+            if dock.open_in_editor.contains(x, y) {
+                return Some(DialogPart::OpenInEditor);
+            }
         }
         let row = (dock.list.list.contains(x, y))
             .then(|| {
@@ -318,31 +305,13 @@ impl App {
         Some(row.unwrap_or(DialogPart::Body))
     }
 
-    /// 处理在辅助栏的「搜索」标签中部位 `part` 上按下鼠标左键：查询框放进焦点，开关切换，单击
-    /// 文件标题切换折叠，单击匹配打开，固定的位置列表保留双击打开。
+    /// 单击标题切换折叠，单击匹配打开，固定的位置列表保留双击打开。
     pub(in crate::app) fn press_docked_search(&mut self, part: DialogPart, x: f32, y: f32) {
         match part {
-            DialogPart::Search => {
-                self.submit_search_dialog();
-                return;
-            }
-            DialogPart::Query => {
-                // 对话框与查询框共用同一段文字，先关掉对话框，点击按这里的框定位。
-                if self.search_dialog.open {
-                    self.close_search_dialog();
-                }
-                self.set_focus(Focus::SearchDialog);
-                self.click_field(x, y);
-                return self.request_redraw();
-            }
-            DialogPart::Option(i) => {
-                let buttons = [PanelButton::Case, PanelButton::Word, PanelButton::Regex];
-                self.toggle_search_dialog_option(buttons[i]);
-                return;
-            }
-            DialogPart::Stop => {
-                self.search_dialog.engine.stop();
-                return self.request_redraw();
+            DialogPart::Search | DialogPart::Query | DialogPart::Option(_) => return,
+            DialogPart::QueryHeader(i) => {
+                self.set_focus(Focus::SearchDock);
+                self.toggle_query_group(i);
             }
             DialogPart::CopyAll => {
                 self.copy_all_docked_results();

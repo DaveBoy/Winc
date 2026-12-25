@@ -544,7 +544,7 @@ impl App {
         self.panels.global.selected = None;
         self.panels.global.due = None;
         self.panels.global.rebuild_rows();
-        self.search_dialog.engine.clear();
+        self.search_dialog.clear_query_results();
         self.search_dialog.form_error = None;
         // Git 面板中的日志属于旧目录，与编辑区的标签一同关闭。
         self.close_panel_logs();

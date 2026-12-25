@@ -65,12 +65,14 @@ fn draw_search_tab(
             color,
         );
         let close = workspace::top_bar::tab_close(rect);
-        if active || hovered {
+        if tab != AuxTab::Result(None) && (active || hovered) {
             let on = app.pointer.hover == Hover::TerminalHeader(HeaderHit::AuxClose(tab));
             workspace::top_bar::draw_tab_close(frame, p, close, on, clip);
         }
         if clip.w > 0.0 {
-            hits.push((close.intersect(clip), HeaderHit::AuxClose(tab)));
+            if tab != AuxTab::Result(None) {
+                hits.push((close.intersect(clip), HeaderHit::AuxClose(tab)));
+            }
             hits.push((clip, HeaderHit::AuxTab(tab)));
         }
         x = rect.right() + TAB_GAP;

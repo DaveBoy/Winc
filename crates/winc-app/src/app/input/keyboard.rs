@@ -792,23 +792,44 @@ impl App {
         }
     }
 
-    /// 处理在文件中查找的输入框中的按键：`↑` `↓` `PageUp` `PageDown` 移动选中项，回车提交查询，
-    /// `Esc` 关闭，其余交给输入框，编辑时保留已提交的结果。
+    /// 搜索输入框上下键沿用输入历史，Alt+下打开下拉；下拉选择只填入草稿。
     fn on_key_search_dialog(&mut self, event: &KeyEvent, base: &str, cmd: bool) {
-        let selected = self.search_dialog.selected;
+        if self.search_dialog.history.open {
+            match &event.logical_key {
+                Key::Named(NamedKey::ArrowDown) => self.move_dialog_history(false, 1),
+                Key::Named(NamedKey::ArrowUp) => self.move_dialog_history(true, 1),
+                Key::Named(NamedKey::PageDown) => self.move_dialog_history(false, 8),
+                Key::Named(NamedKey::PageUp) => self.move_dialog_history(true, 8),
+                Key::Named(NamedKey::Enter) => {
+                    self.pick_dialog_history(self.search_dialog.history.selected)
+                }
+                Key::Named(NamedKey::Delete) => {
+                    self.remove_dialog_history(self.search_dialog.history.selected)
+                }
+                Key::Named(NamedKey::Escape) => self.search_dialog_escape(),
+                Key::Named(NamedKey::Tab) => {
+                    self.search_dialog.history.open = false;
+                    self.cycle_search_dialog_focus(self.pointer.modifiers.shift_key());
+                    self.request_redraw();
+                }
+                _ => {
+                    self.search_dialog.history.open = false;
+                    self.on_key_field(event, base, cmd);
+                }
+            }
+            return;
+        }
         match &event.logical_key {
+            Key::Named(NamedKey::ArrowDown)
+                if self.focus == Focus::SearchDialog && self.pointer.modifiers.alt_key() =>
+            {
+                self.toggle_search_dialog_history()
+            }
             Key::Named(NamedKey::Escape) => self.search_dialog_escape(),
             Key::Named(NamedKey::Enter) if cmd => self.dock_search_results(),
             Key::Named(NamedKey::Enter) => self.submit_search_dialog(),
-            Key::Named(NamedKey::ArrowDown) => self.search_dialog_select(selected + 1),
-            Key::Named(NamedKey::ArrowUp) => self.search_dialog_select(selected.saturating_sub(1)),
-            Key::Named(NamedKey::PageDown) => {
-                self.search_dialog_select(selected + self.search_dialog_page());
-            }
-            Key::Named(NamedKey::PageUp) => {
-                let page = self.search_dialog_page();
-                self.search_dialog_select(selected.saturating_sub(page));
-            }
+            Key::Named(NamedKey::ArrowDown) => self.edit_field(|field| field.recall(false)),
+            Key::Named(NamedKey::ArrowUp) => self.edit_field(|field| field.recall(true)),
             // 按表单顺序切换，跳过当前范围不可用的控件。
             Key::Named(NamedKey::Tab) => {
                 self.cycle_search_dialog_focus(self.pointer.modifiers.shift_key());

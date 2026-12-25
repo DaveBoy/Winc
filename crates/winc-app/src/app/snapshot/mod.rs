@@ -28,6 +28,7 @@ mod lsp;
 mod preview;
 #[cfg(unix)]
 mod remote;
+mod search_panel;
 mod selected;
 mod settings;
 mod table;

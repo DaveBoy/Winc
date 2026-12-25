@@ -1,7 +1,117 @@
-//! 在文件中查找的对话框和底部面板「搜索」标签的测试：搜索、选择、打开、移动和改变大小、
 //! 按设置打开、放进底部面板、文件掩码和范围、预览的缓存、结果列表的滚动条。
 
 use super::*;
+
+#[test]
+fn search_dialog_archived_hit_navigates_after_repeated_expansion() {
+    use crate::app::workspace::search_dialog::{DialogPart, SearchScope};
+    let mut app = blank_app(false);
+    app.editor.open_untitled_with("events.log", "14:20:00 INFO  连接成功\r\n14:20:01 WARN  请求超时\r\n14:20:02 ERROR 连接已断开\r\n14:20:03 INFO  重新连接\r\n14:20:04 WARN  等待超时\r\n14:20:05 ERROR 连接超时");
+    paint(&mut app);
+    for query in ["INFO", "ERROR", "超时"] {
+        app.open_search_dialog_with(Some(query.to_owned()));
+        app.search_dialog.scope = SearchScope::File;
+        app.submit_search_dialog();
+        app.search_dialog.engine.wait();
+        app.poll_search_dialog(Instant::now());
+    }
+    app.terminal.primary.motion = None;
+    app.terminal.other.motion = None;
+    app.relayout();
+    assert_eq!(app.search_dialog.hits.len(), 3);
+    for count in [5, 3, 5] {
+        app.press_docked_search(DialogPart::QueryHeader(1), 0.0, 0.0);
+        assert_eq!(app.search_dialog.hits.len(), count);
+    }
+    app.press_docked_search(DialogPart::Row(3), 0.0, 0.0);
+    let doc = app.editor.active().unwrap();
+    assert_eq!(
+        doc.text_range(doc.selection.from(), doc.selection.to())
+            .as_deref(),
+        Some("ERROR")
+    );
+    assert_eq!(app.search_dialog.query_title(0), "超时");
+    shoot_if_asked(&mut app, "v3-results");
+    app.open_search_dialog_with(None);
+    app.toggle_search_dialog_history();
+    shoot_if_asked(&mut app, "v3-history");
+}
+
+#[test]
+fn search_dialog_history_select_delete_clear_and_submission_persist() {
+    use crate::app::workspace::search_dialog::{DialogPart, SearchScope};
+    let mut app = blank_app(false);
+    app.editor.open_untitled_with("test.log", "old\nnew");
+    app.state.search_history = vec!["new".into(), "old".into()];
+    paint(&mut app);
+    app.open_search_dialog_with(Some("draft".into()));
+    app.search_dialog.scope = SearchScope::File;
+    let parts = app.search_dialog_parts();
+    let (x, y) = (parts.history.x + 2.0, parts.history.y + 2.0);
+    assert_eq!(app.search_dialog_part_at(x, y), Some(DialogPart::History));
+    app.press_search_dialog(DialogPart::History, x, y);
+    paint(&mut app);
+    let layout = app
+        .dialog_history_parts(&app.search_dialog_parts())
+        .unwrap();
+    assert_eq!(layout.count, 2);
+    let row = layout.row(1);
+    assert_eq!(
+        app.search_dialog_part_at(row.x + 3.0, row.y + 3.0),
+        Some(DialogPart::HistoryPick(1))
+    );
+    let remove = layout.remove(1);
+    assert_eq!(
+        app.search_dialog_part_at(remove.x + 3.0, remove.y + 3.0),
+        Some(DialogPart::HistoryRemove(1))
+    );
+    app.press_search_dialog(DialogPart::HistoryPick(1), row.x, row.y);
+    assert_eq!(app.search_dialog.query.text(), "old");
+    assert!(app.search_dialog.engine.query().is_none());
+    assert!(!app.search_dialog.history.open);
+    app.submit_search_dialog();
+    assert_eq!(app.state.search_history, vec!["old", "new"]);
+    app.open_search_dialog_with(None);
+    app.press_search_dialog(DialogPart::History, 0.0, 0.0);
+    app.press_search_dialog(DialogPart::HistoryRemove(0), 0.0, 0.0);
+    assert_eq!(app.state.search_history, vec!["new"]);
+    assert!(app.search_dialog.history.open);
+    app.press_search_dialog(DialogPart::HistoryClear, 0.0, 0.0);
+    assert!(app.state.search_history.is_empty());
+    app.close_search_dialog();
+    assert!(app.state.search_history.is_empty());
+    app.open_search_dialog_with(None);
+    app.press_search_dialog(DialogPart::History, 0.0, 0.0);
+    paint(&mut app);
+    assert_eq!(
+        app.dialog_history_parts(&app.search_dialog_parts())
+            .unwrap()
+            .count,
+        0
+    );
+}
+
+#[test]
+fn search_dialog_history_pages_all_entries_and_retains_up_down_recall() {
+    use crate::app::workspace::search_dialog::DialogPart;
+    let mut app = blank_app(false);
+    app.state.search_history = (0..50).map(|i| format!("query-{i}")).collect();
+    paint(&mut app);
+    app.open_search_dialog_with(Some("draft".into()));
+    app.edit_field(|field| field.recall(true));
+    assert_eq!(app.search_dialog.query.text(), "query-0");
+    app.press_search_dialog(DialogPart::History, 0.0, 0.0);
+    app.move_dialog_history(false, 49);
+    let parts = app.search_dialog_parts();
+    let layout = app.dialog_history_parts(&parts).unwrap();
+    assert_eq!(app.search_dialog.history.selected, 49);
+    assert!(layout.first > 0 && layout.first + layout.count == 50);
+    assert!(layout.card.bottom() <= app.layout.window.bottom());
+    paint(&mut app);
+    app.pick_dialog_history(49);
+    assert_eq!(app.search_dialog.query.text(), "query-49");
+    assert!(app.search_dialog.engine.query().is_none());
+}
 
 #[test]
 fn search_dialog_without_workspace_browses_and_remembers_directory() {
@@ -212,21 +322,18 @@ fn search_dialog_button_submits_but_option_and_directory_changes_wait() {
     assert!(!app.search_dialog.hits.is_empty());
     app.dock_search_results();
     let dock = app.docked_parts().unwrap();
-    let (x, y) = (dock.summary.x + 2.0, dock.summary.y + 2.0);
-    assert_eq!(app.docked_part_at(x, y), Some(DialogPart::Search));
-    app.search_dialog.query.set_text("load_config");
-    app.press_docked_search(DialogPart::Search, x, y);
-    assert_eq!(
-        app.search_dialog.engine.query().unwrap().text,
-        "load_config"
-    );
-    app.search_dialog.engine.wait();
+    assert_eq!(dock.summary.h, 0.0);
+    assert!(matches!(
+        app.docked_part_at(dock.list.list.x + 10.0, dock.list.list.y + 5.0),
+        Some(DialogPart::QueryHeader(_))
+    ));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// 换了查询而新的结果还没到时，列表留着上一次的结果（淡色），新的结果到了再换上并回到第一条。
+/// 新查询立即归档上一轮；展开旧结果不改变当前任务，关面板不清空搜索词。
 #[test]
-fn old_results_stay_until_new_ones_arrive() {
+fn old_results_fold_and_close_independently_of_input_history() {
+    use crate::app::workspace::search_dialog::DialogPart;
     let dir = search_folder("search-dialog-stale");
     let mut app = app_with(&dir, false);
     paint(&mut app);
@@ -241,20 +348,33 @@ fn old_results_stay_until_new_ones_arrive() {
 
     app.search_dialog.query.set_text("load_config");
     app.submit_search_dialog();
-    app.open_search_dialog_with(None);
-    assert!(app.search_dialog.stale);
-    assert_eq!(app.search_dialog.hits.len(), before);
-    // 这时回车不打开上一次的结果。
-    let opened = app.editor.documents.len();
-    app.search_dialog_accept();
-    assert!(app.search_dialog.open);
-    assert_eq!(app.editor.documents.len(), opened);
-
+    assert_eq!(
+        app.search_dialog.row_part(0),
+        Some(DialogPart::QueryHeader(0))
+    );
     app.search_dialog.engine.wait();
     app.poll_search_dialog(Instant::now());
-    assert!(!app.search_dialog.stale);
-    assert!(app.search_dialog.hits.len() < before);
-    assert_eq!(app.search_dialog.selected, 0);
+    let latest = app.search_dialog.hits.len();
+    assert!(latest < before);
+    let header = app.search_dialog.row_count() - 1;
+    assert_eq!(
+        app.search_dialog.row_part(header),
+        Some(DialogPart::QueryHeader(1))
+    );
+    app.press_docked_search(DialogPart::QueryHeader(1), 0.0, 0.0);
+    paint(&mut app);
+    assert_eq!(app.search_dialog.hits.len(), latest + before);
+    assert_eq!(
+        app.search_dialog.engine.query().unwrap().text,
+        "load_config"
+    );
+    let words = app.state.search_history.clone();
+    assert!(!words.is_empty());
+    app.close_result_tab(None);
+    assert_eq!(app.search_dialog.row_count(), 0);
+    assert!(app.search_dialog.engine.query().is_none());
+    assert_eq!(app.state.search_history, words);
+    assert!(!app.docked_search_shown());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -289,16 +409,21 @@ fn dock_find_in_current_file_works_on_untitled_and_exports_or_copies() {
     );
     use crate::app::workspace::search_dialog::DialogPart;
     app.press_docked_search(DialogPart::File(0), 10.0, 10.0);
-    assert_eq!(app.search_dialog.row_count(), 1);
+    assert_eq!(app.search_dialog.row_count(), 2); // 查询标题、文件标题
     app.search_dialog_accept();
-    assert_eq!(app.search_dialog.row_count(), 4);
+    assert_eq!(app.search_dialog.row_count(), 5);
     app.press_docked_search(DialogPart::Row(1), 15.0, 15.0);
     let doc = app.editor.active().unwrap();
     assert_eq!(doc.selection.from(), 22);
     assert_eq!(doc.selection.to(), 27);
-    let (marks, current) = app.log_marks(doc, 1).unwrap();
-    assert_eq!((marks.len(), current), (2, Some(12)));
+    // 重选其他文字和取消选区不受仍在底部显示的搜索结果影响。
+    app.go_to(0, 0, 4);
     paint(&mut app);
+    let selection = app.editor.active().unwrap().selection;
+    assert_eq!((selection.from(), selection.to()), (0, 4));
+    app.go_to(0, 0, 0);
+    paint(&mut app);
+    assert!(app.editor.active().unwrap().selection.is_empty());
 
     let before_tabs = app.editor.documents.len();
     app.open_docked_results_in_editor();
@@ -358,9 +483,9 @@ fn open_search_dialog_in_dir_scopes_results_and_docks_to_panel() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// 搜索浮窗预览区存在超宽行时，点击并拖动底部水平滚动条可横向滚动预览。
+/// 搜索结果不加载右侧预览，超长行也使用整行宽度。
 #[test]
-fn search_dialog_preview_horizontal_scrollbar_drags_to_scroll() {
+fn search_dialog_uses_full_width_without_a_preview() {
     let dir = search_folder("search-dialog-preview-hbar");
     let long_line = format!("needle {}", "x".repeat(260));
     std::fs::write(dir.join("wide.txt"), format!("{long_line}\n")).unwrap();
@@ -374,39 +499,11 @@ fn search_dialog_preview_horizontal_scrollbar_drags_to_scroll() {
     app.poll_search_dialog(Instant::now());
     paint(&mut app);
 
-    let preview = app
-        .hits
-        .search_preview
-        .expect("preview hit area should be recorded");
-    assert!(preview.max > 0.0, "long line should overflow horizontally");
-    let track = preview.area;
-    let bar_y = track.bottom() - 3.0;
-    let start_x = track.x + 12.0;
-    let end_x = track.right() - 12.0;
-
-    app.on_mouse_move(start_x, bar_y);
-    app.on_mouse_down(MouseButton::Left);
-    assert!(matches!(
-        app.pointer.drag,
-        Drag::Scrollbar {
-            bar: winc_layout::Scrollbar::SearchPreview,
-            ..
-        }
-    ));
-    app.on_mouse_move(end_x, bar_y);
-    app.on_mouse_up(MouseButton::Left);
-
-    let scrolled = app
-        .search_dialog
-        .preview
-        .x
-        .expect("dragging preview scrollbar should update the preview scroll");
-    assert!(
-        scrolled > preview.max * 0.5,
-        "expected the preview scroll near right end, got {scrolled} (max={})",
-        preview.max
-    );
-
+    let dock = app.docked_parts().unwrap();
+    assert_eq!(dock.list.list.w, app.results_card().w);
+    assert_eq!(dock.preview.w, 0.0);
+    assert!(app.hits.search_preview.is_none());
+    assert!(!app.search_dialog.preview.is_loading());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -437,12 +534,11 @@ fn compact_form_grows_only_for_fields_and_keeps_results_in_dock() {
     paint(&mut app);
     let dock = app.docked_parts().unwrap();
     assert_eq!(app.search_results_extent().unwrap().0.y, dock.list.list.y);
-    assert_eq!(
-        app.docked_part_at(dock.copy_all.x + 2.0, dock.copy_all.y + 2.0),
-        Some(DialogPart::CopyAll)
-    );
+    assert_eq!(dock.copy_all.w, 0.0);
+    assert_eq!(dock.open_in_editor.w, 0.0);
+    assert_eq!(dock.summary.h, 0.0);
     app.close_search_dialog();
-    app.press_docked_search(DialogPart::OpenInEditor, 0.0, 0.0);
+    app.open_docked_results_in_editor();
     assert!(
         app.editor
             .active()

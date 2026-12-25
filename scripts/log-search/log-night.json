@@ -2,6 +2,7 @@
   "name": "日志 · 夜间",
   "base": "winc-night",
   "colors": {
+    "selection": "#ED730094",
     "search": { "match": "#E8B34A52", "current": "#ED730094", "resultMatch": "#D7A52866", "ruler": "#FFA726E0" }
   }
 }

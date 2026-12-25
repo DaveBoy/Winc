@@ -397,7 +397,39 @@ fn draw_grouped_rows(app: &App, frame: &mut Frame<'_>, parts: &PickerParts, view
         let clip = row.intersect(parts.list);
         let right = row.right() - 14.0;
         let entry = d.groups.rows[i];
+        if let ResultRow::Query(index) = entry {
+            let hover = app.pointer.hover == Hover::SearchDock(DialogPart::QueryHeader(index));
+            let background = if i == selected || hover {
+                p.selected
+            } else {
+                p.accent_fill.alpha(0.24)
+            };
+            frame.rect_clipped(row.inset(6.0, 1.0), RADIUS_ROW, background, clip);
+            let dir = if d.query_folded(index) {
+                icons::Direction::Right
+            } else {
+                icons::Direction::Down
+            };
+            let cy = icon_center_y(app, row, app.fonts.ui);
+            icons::chevron(frame, (row.x + 17.0, cy), 7.0, dir, p.text_muted, clip);
+            let stats = d.query_statistics(index);
+            let x = row.x + 30.0;
+            let available = (right - x).max(0.0);
+            let stats = ellipsize(frame, &stats, app.fonts.ui_small, available * 0.65);
+            let stats_w = frame.measure(Font::ui(app.fonts.ui_small), &stats);
+            let query = format!("“{}”", d.query_title(index));
+            let query = ellipsize(
+                frame,
+                &query,
+                app.fonts.ui,
+                (available - stats_w - 12.0).max(0.0),
+            );
+            ui_text(frame, app, x, row, &query, p.text, clip);
+            ui_text_small(frame, app, right - stats_w, row, &stats, p.text_muted, clip);
+            continue;
+        }
         let (index, hovered) = match entry {
+            ResultRow::Query(_) => unreachable!(),
             ResultRow::File { first, .. } => (first, hover == Some(first)),
             ResultRow::Hit(hit) => (hit, view.hovered == Some(hit)),
         };
@@ -409,6 +441,9 @@ fn draw_grouped_rows(app: &App, frame: &mut Frame<'_>, parts: &PickerParts, view
             frame.rect_clipped(row.inset(6.0, 1.0), RADIUS_ROW, color, clip);
         }
         if let ResultRow::File { count, folded, .. } = entry {
+            if i != selected && !hovered {
+                frame.rect_clipped(row.inset(6.0, 1.0), RADIUS_ROW, p.group_bg, clip);
+            }
             let dir = if folded {
                 icons::Direction::Right
             } else {

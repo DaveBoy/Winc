@@ -56,6 +56,7 @@ impl App {
     /// 它的书签排在最前。
     pub(in crate::app) fn restore_result_tabs(&mut self, session: Option<&AuxSession>) {
         self.list_results();
+        self.search_dialog.clear_query_results();
         let first = session
             .and_then(|s| s.bookmarks.as_deref())
             .and_then(|file| {

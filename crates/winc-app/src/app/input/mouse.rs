@@ -248,6 +248,21 @@ impl App {
         // 在文件中查找的对话框（或辅助栏的「搜索」）在鼠标下、上面没有盖着别的东西时才交给它：
         // 设置、对话框、提示框、菜单和命令面板都在它上面。
         if !covered && self.search_dialog_part_at(x, y).is_some() {
+            if self.search_dialog.history.open {
+                let parts = self.search_dialog_parts();
+                if self
+                    .dialog_history_parts(&parts)
+                    .is_some_and(|layout| layout.card.contains(x, y))
+                {
+                    let dy = match delta {
+                        MouseScrollDelta::LineDelta(_, lines) => -lines,
+                        MouseScrollDelta::PixelDelta(p) => -p.y as f32,
+                    };
+                    if dy != 0.0 {
+                        self.move_dialog_history(dy < 0.0, 1);
+                    }
+                }
+            }
             return;
         }
         let search = self.docked_part_at(x, y).is_some();

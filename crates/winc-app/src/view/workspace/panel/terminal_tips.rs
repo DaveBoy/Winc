@@ -123,6 +123,15 @@ pub(super) fn header_tip(app: &App, hit: HeaderHit) -> Option<(Rect, String)> {
         }
         hit @ HeaderHit::Hide => {
             let rect = app.terminal_hovered_hit(hit)?;
+            let dock = app.terminal.group_dock(app.terminal_group_under_pointer()?);
+            if app.search_results_in_dock(dock) {
+                let text = if app.search_panel_minimized() {
+                    t!("terminal-restore-panel")
+                } else {
+                    t!("menu-window-minimize")
+                };
+                return Some((rect, text.to_owned()));
+            }
             Some((
                 rect,
                 with_key(
@@ -136,6 +145,10 @@ pub(super) fn header_tip(app: &App, hit: HeaderHit) -> Option<(Rect, String)> {
                 ),
             ))
         }
+        hit @ HeaderHit::AuxClose(crate::app::AuxTab::Result(None)) => Some((
+            app.terminal_hovered_hit(hit)?,
+            t!("common-close").to_owned(),
+        )),
         hit @ HeaderHit::Run(button) => {
             use crate::app::terminal::run::RunButton;
             let rect = app.terminal_hovered_hit(hit)?;
