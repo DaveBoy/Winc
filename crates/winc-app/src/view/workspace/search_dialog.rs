@@ -161,6 +161,15 @@ fn draw_dialog(app: &mut App, frame: &mut Frame<'_>) {
     let preview = {
         let app = &*app;
         let d = &app.search_dialog;
+        draw_button(
+            frame,
+            p,
+            parts.search,
+            card,
+            hovered(app, DialogPart::Search),
+            false,
+        );
+        icons::magnifier(frame, center(parts.search), p.text_muted, card);
         let on = [d.case_sensitive, d.whole_word, d.regex];
         let toggles =
             [0, 1, 2].map(|i| (parts.options[i], on[i], hovered(app, DialogPart::Option(i))));
@@ -313,6 +322,16 @@ pub(in crate::view) fn tooltip(app: &App, frame: &mut Frame<'_>) -> Option<(Rect
     use winc_keymap::{KeyCode, Mods, Os, Stroke};
     use winc_layout::{SearchButton, TIP_KEY};
     let part = match app.pointer.hover {
+        Hover::SearchDock(DialogPart::Search) => {
+            let dock = app.docked_parts()?;
+            let rect = Rect::new(
+                dock.summary.x,
+                dock.summary.y,
+                dock.query.x - dock.summary.x,
+                dock.summary.h,
+            );
+            return Some((rect, t!("workspace-search-placeholder").to_owned()));
+        }
         Hover::SearchDock(DialogPart::Option(i)) => {
             let button = [SearchButton::Case, SearchButton::Word, SearchButton::Regex][i];
             return Some((app.docked_parts()?.options[i], button.label()));
@@ -342,6 +361,7 @@ pub(in crate::view) fn tooltip(app: &App, frame: &mut Frame<'_>) -> Option<(Rect
     let d = &app.search_dialog;
     let stroke = |key, mods| Stroke { key, mods }.label(Os::CURRENT);
     match part {
+        DialogPart::Search => Some((parts.search, t!("workspace-search-placeholder").to_owned())),
         DialogPart::Option(i) => {
             let button = [SearchButton::Case, SearchButton::Word, SearchButton::Regex][i];
             Some((parts.options[i], button.label()))
@@ -470,6 +490,15 @@ fn draw_dock_query(app: &mut App, frame: &mut Frame<'_>, dock: &DockParts) {
         row.x + PICKER_ICON_X + icons::FILE_WIDTH / 2.0,
         row.y + row.h / 2.0,
     );
+    let search = Rect::new(row.x, row.y, dock.query.x - row.x, row.h);
+    draw_button(
+        frame,
+        &app.palette,
+        search,
+        card,
+        app.pointer.hover == Hover::SearchDock(DialogPart::Search),
+        false,
+    );
     icons::magnifier(frame, glass, app.palette.text_dim, card);
     let (summary, color) = summary(app);
     let summary_room = (dock.query.w - 48.0).max(0.0);
@@ -584,7 +613,7 @@ fn draw_empty(app: &App, frame: &mut Frame<'_>, area: Rect, dialog: bool) {
     let failed = d.engine.error().is_some();
     let message = if d.pinned.is_some() {
         t!("editor-bookmark-none-workspace")
-    } else if d.query.text().is_empty() {
+    } else if d.engine.query().is_none_or(|q| q.text.is_empty()) {
         t!("workspace-search-empty")
     } else if !searching && !failed && d.engine.remote_failed() {
         t!("workspace-search-remote-failed")
@@ -595,7 +624,7 @@ fn draw_empty(app: &App, frame: &mut Frame<'_>, area: Rect, dialog: bool) {
     } else {
         return;
     };
-    let hints = d.pinned.is_none() && d.query.text().is_empty();
+    let hints = d.pinned.is_none() && d.engine.query().is_none_or(|q| q.text.is_empty());
     let line_h = 24.0;
     let block_h = if hints { line_h * 2.0 + 8.0 } else { line_h };
     let top = (area.y + (area.h - block_h) / 2.0).round();
@@ -630,7 +659,7 @@ fn draw_empty(app: &App, frame: &mut Frame<'_>, area: Rect, dialog: bool) {
         (up_down, t!("workspace-search-hint-select")),
         (
             key(KeyCode::Enter, Mods::NONE),
-            t!("workspace-search-hint-open"),
+            t!("workspace-search-placeholder"),
         ),
     ];
     if dialog {
@@ -668,7 +697,7 @@ fn summary(app: &App) -> (String, Color) {
     if let Some(error) = engine.error().filter(|_| !pending) {
         return (error.to_owned(), p.error);
     }
-    if d.query.text().is_empty() {
+    if engine.query().is_none_or(|q| q.text.is_empty()) {
         return (String::new(), p.text_dim);
     }
     let searching = engine.is_running() || pending;

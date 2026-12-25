@@ -3,6 +3,113 @@
 
 use super::*;
 
+/// 查询、掩码和排除条件的编辑均保留已提交结果，包含清空查询和停靠后的查询输入。
+#[test]
+fn search_dialog_edits_keep_committed_results_until_submit() {
+    let dir = search_folder("search-dialog-explicit-submit");
+    let mut app = app_with(&dir, false);
+    paint(&mut app);
+    app.open_search_dialog();
+    app.search_dialog.query.set_text("config");
+    app.submit_search_dialog();
+    app.search_dialog.engine.wait();
+    app.poll_search_dialog(Instant::now());
+    let before = app.search_dialog.hits.len();
+    assert!(before > 1);
+    app.search_dialog_select(1);
+
+    app.search_dialog.query.select_all();
+    app.edit_field(|f| f.insert("load_config"));
+    app.poll_search_dialog(Instant::now() + std::time::Duration::from_secs(2));
+    assert!(app.search_dialog.due.is_none());
+    assert_eq!(app.search_dialog.engine.query().unwrap().text, "config");
+    assert_eq!(app.search_dialog.hits.len(), before);
+    assert_eq!(app.search_dialog.selected, 1);
+    assert!(!app.search_dialog.stale);
+
+    app.toggle_search_mask();
+    app.edit_field(|f| f.insert("*.rs"));
+    app.set_focus(Focus::SearchExclude);
+    app.edit_field(|f| f.insert("missing/**"));
+    assert!(app.search_dialog.engine.query().unwrap().include.is_empty());
+    assert!(app.search_dialog.engine.query().unwrap().exclude.is_empty());
+
+    app.dock_search_results();
+    app.set_focus(Focus::SearchDialog);
+    app.search_dialog.query.select_all();
+    app.edit_field(|f| f.delete(crate::field::Unit::Char, false));
+    assert!(app.search_dialog.query.text().is_empty());
+    app.poll_search_dialog(Instant::now() + std::time::Duration::from_secs(2));
+    assert_eq!(app.search_dialog.hits.len(), before);
+    assert_eq!(app.search_dialog.engine.query().unwrap().text, "config");
+    app.open_docked_results_in_editor();
+    let exported = app
+        .editor
+        .active()
+        .unwrap()
+        .text_range(0, usize::MAX)
+        .unwrap();
+    assert!(exported.contains("config"));
+
+    app.search_dialog.query.set_text("load_config");
+    app.submit_search_dialog();
+    assert!(!app.search_dialog.open);
+    assert_eq!(
+        app.search_dialog.engine.query().unwrap().text,
+        "load_config"
+    );
+    assert_eq!(app.search_dialog.engine.query().unwrap().include, "*.rs");
+    assert_eq!(
+        app.search_dialog.engine.query().unwrap().exclude,
+        "missing/**"
+    );
+    app.search_dialog.engine.wait();
+    app.poll_search_dialog(Instant::now());
+    assert!(app.search_dialog.hits.len() < before);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// 浮窗搜索按钮能命中并提交，选项和目录变化仍立即搜索。
+#[test]
+fn search_dialog_button_submits_and_option_and_directory_changes_still_run() {
+    use crate::app::workspace::search_dialog::DialogPart;
+    let dir = search_folder("search-dialog-submit-button");
+    let mut app = app_with(&dir, false);
+    paint(&mut app);
+    app.open_search_dialog();
+    app.search_dialog.query.set_text("CONFIG");
+    let parts = app.search_dialog_parts();
+    let (x, y) = (parts.search.x + 1.0, parts.search.y + 1.0);
+    assert_eq!(app.search_dialog_part_at(x, y), Some(DialogPart::Search));
+    assert!(parts.query.right() <= parts.options[0].x);
+    assert!(parts.mask_toggle.right() <= parts.search.x);
+    app.press_search_dialog(DialogPart::Search, x, y);
+    assert_eq!(app.search_dialog.engine.query().unwrap().text, "CONFIG");
+    app.toggle_search_dialog_option(PanelButton::Case);
+    assert!(app.search_dialog.engine.query().unwrap().case_sensitive);
+    app.search_dialog.engine.wait();
+    app.poll_search_dialog(Instant::now());
+    assert!(app.search_dialog.hits.is_empty());
+
+    app.search_dialog.query.set_text("config");
+    app.open_search_dialog_in_dir(dir.join("src"));
+    app.search_dialog.engine.wait();
+    app.poll_search_dialog(Instant::now());
+    assert!(!app.search_dialog.hits.is_empty());
+    app.dock_search_results();
+    let dock = app.docked_parts().unwrap();
+    let (x, y) = (dock.summary.x + 2.0, dock.summary.y + 2.0);
+    assert_eq!(app.docked_part_at(x, y), Some(DialogPart::Search));
+    app.search_dialog.query.set_text("load_config");
+    app.press_docked_search(DialogPart::Search, x, y);
+    assert_eq!(
+        app.search_dialog.engine.query().unwrap().text,
+        "load_config"
+    );
+    app.search_dialog.engine.wait();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// 换了查询而新的结果还没到时，列表留着上一次的结果（淡色），新的结果到了再换上并回到第一条。
 #[test]
 fn old_results_stay_until_new_ones_arrive() {

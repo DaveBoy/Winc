@@ -788,14 +788,14 @@ impl App {
         }
     }
 
-    /// 处理在文件中查找的对话框中的按键：`↑` `↓` `PageUp` `PageDown` 移动选中项，回车打开，
-    /// `Esc` 关闭，其余交给输入框，内容变化后重新搜索。
+    /// 处理在文件中查找的输入框中的按键：`↑` `↓` `PageUp` `PageDown` 移动选中项，回车提交查询，
+    /// `Esc` 关闭，其余交给输入框，编辑时保留已提交的结果。
     fn on_key_search_dialog(&mut self, event: &KeyEvent, base: &str, cmd: bool) {
         let selected = self.search_dialog.selected;
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => self.search_dialog_escape(),
             Key::Named(NamedKey::Enter) if cmd => self.dock_search_results(),
-            Key::Named(NamedKey::Enter) => self.search_dialog_accept(),
+            Key::Named(NamedKey::Enter) => self.submit_search_dialog(),
             Key::Named(NamedKey::ArrowDown) => self.search_dialog_select(selected + 1),
             Key::Named(NamedKey::ArrowUp) => self.search_dialog_select(selected.saturating_sub(1)),
             Key::Named(NamedKey::PageDown) => {
@@ -826,7 +826,7 @@ impl App {
                 self.set_focus(focus);
                 self.reset_blink();
             }
-            // 内容变化后的重新搜索由 `edit_field` 统一安排，输入法提交和粘贴同样经过那里。
+            // 输入法提交和粘贴同样只更新字段，等回车或搜索按钮提交。
             _ => self.on_key_field(event, base, cmd),
         }
     }

@@ -17,7 +17,6 @@ use std::time::Instant;
 use cpui_render::Rect;
 use winc_editor::{ProjectSearch, Query};
 
-use super::global::SEARCH_DELAY;
 use super::picker::PICKER_ROW;
 use super::*;
 use crate::app::editor::definition::{Place, Places, PlacesKind};
@@ -76,6 +75,8 @@ pub enum DialogPart {
     Stop,
     /// 查询输入框。
     Query,
+    /// 提交当前查询。
+    Search,
     /// 查询框右端的「过滤」：显示或隐藏文件掩码和「排除」。
     MaskToggle,
     /// 文件掩码输入框。
@@ -138,6 +139,7 @@ pub(crate) struct DialogParts {
     /// 查询框、其中查询文字的区域、搜索选项开关和「过滤」。
     pub query_row: Rect,
     pub query: Rect,
+    pub search: Rect,
     pub options: [Rect; 3],
     pub mask_toggle: Rect,
     /// 文件掩码的输入框；隐藏时高度为 0。
@@ -533,13 +535,22 @@ impl App {
         self.request_redraw();
     }
 
-    /// 查询或选项变化：`now` 为 `true` 时立即搜索，否则等待 [`SEARCH_DELAY`]。
+    /// 选项或范围变化时立即搜索；输入编辑只更新表单，保留已提交的结果。
     pub(in crate::app) fn search_dialog_changed(&mut self, now: bool) {
-        if now || self.search_dialog.query.text().is_empty() {
+        if now {
             self.run_search_dialog();
         } else {
-            self.search_dialog.due = Some(Instant::now() + SEARCH_DELAY);
+            self.search_dialog.due = None;
         }
+        self.request_redraw();
+    }
+
+    /// 从查询输入框按回车或点击搜索按钮时提交，结果列表中的回车仍用于打开选中项。
+    pub(in crate::app) fn submit_search_dialog(&mut self) {
+        self.search_dialog.query.remember();
+        self.search_dialog.mask.remember();
+        self.search_dialog.exclude.remember();
+        self.run_search_dialog();
         self.request_redraw();
     }
 
@@ -767,7 +778,8 @@ impl App {
             (items.iter()).position(|p| p.line == line && p.col == col && p.path == path)
         });
         d.hits = (0..items.len()).collect();
-        d.places = Some(Places::search(d.query.text().to_owned(), items));
+        let query = d.engine.query().map_or("", |q| q.text.as_str());
+        d.places = Some(Places::search(query.to_owned(), items));
         if reset {
             d.selected = 0;
             d.picked = false;
@@ -996,7 +1008,8 @@ impl App {
         let query_row = Rect::new(x, bar.bottom() + DIALOG_GAP, w, FIELD_H);
         let side = FIELD_H - 6.0;
         let square = |right: f32| Rect::new(right - side, query_row.y + 3.0, side, side);
-        let mask_toggle = square(query_row.right() - 3.0);
+        let search = square(query_row.right() - 3.0);
+        let mask_toggle = square(search.x - BUTTON_GAP);
         let regex = square(mask_toggle.x - BUTTON_GAP);
         let word = square(regex.x - BUTTON_GAP);
         let case = square(word.x - BUTTON_GAP);
@@ -1054,6 +1067,7 @@ impl App {
             scopes,
             query_row,
             query,
+            search,
             options: [case, word, regex],
             mask_toggle,
             mask,
@@ -1111,6 +1125,9 @@ impl App {
         }
         if parts.close.contains(x, y) {
             return Some(DialogPart::Close);
+        }
+        if parts.search.contains(x, y) {
+            return Some(DialogPart::Search);
         }
         if let Some(i) = parts.options.iter().position(|r| r.contains(x, y)) {
             return Some(DialogPart::Option(i));
@@ -1178,6 +1195,7 @@ impl App {
     pub(in crate::app) fn press_search_dialog(&mut self, part: DialogPart, x: f32, y: f32) {
         let rect = self.search_dialog_rect();
         match part {
+            DialogPart::Search => return self.submit_search_dialog(),
             DialogPart::Dock => return self.dock_search_results(),
             DialogPart::CopyAll => return self.copy_all_docked_results(),
             DialogPart::OpenInEditor => {

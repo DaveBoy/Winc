@@ -306,6 +306,9 @@ impl App {
             return Some(DialogPart::Stop);
         }
         let searching = self.search_dialog.pinned.is_none();
+        if searching && x < dock.query.x && dock.summary.contains(x, y) {
+            return Some(DialogPart::Search);
+        }
         if let Some(i) = (dock.options.iter().position(|r| r.contains(x, y))).filter(|_| searching)
         {
             return Some(DialogPart::Option(i));
@@ -328,6 +331,10 @@ impl App {
     /// 一行选中，双击打开。
     pub(in crate::app) fn press_docked_search(&mut self, part: DialogPart, x: f32, y: f32) {
         match part {
+            DialogPart::Search => {
+                self.submit_search_dialog();
+                return;
+            }
             DialogPart::Query => {
                 // 对话框与查询框共用同一段文字，先关掉对话框，点击按这里的框定位。
                 if self.search_dialog.open {
@@ -408,7 +415,11 @@ impl App {
             return;
         }
         if self.search_dialog.pinned.is_none() {
-            let query = self.search_dialog.query.text().to_owned();
+            let query = self
+                .search_dialog
+                .engine
+                .query()
+                .map_or_else(String::new, |q| q.text.clone());
             let (text, targets) = self.format_engine_results(&self.search_dialog.engine, &query);
             self.open_formatted_search_results(&query, &text, targets);
             return;
