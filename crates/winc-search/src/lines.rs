@@ -8,9 +8,12 @@ use winc_core::Lines;
 use crate::matcher::{Matcher, count_chars, joined};
 
 /// 预览中保留匹配之前的最大字符数（字符）；更长时前面用「…」代替。
-const PREVIEW_BEFORE: usize = 24;
+///
+/// 保留量按一屏常见宽度选取：普通长度的一行（含匹配前的内容）会原样保留，由结果面板按实际
+/// 宽度决定是否需要省略，不再在搜索时就为一屏放得下的文本加上「…」。
+const PREVIEW_BEFORE: usize = 256;
 /// 预览的最大字符数（个，取自调参，够显示一行的大部分内容）。
-const PREVIEW_CHARS: usize = 160;
+const PREVIEW_CHARS: usize = 512;
 
 /// 搜索结果中的一处匹配：行号、列范围、预览文本和匹配在预览中的位置。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,4 +233,41 @@ pub fn for_each_line(
         index += 1;
     }
     ControlFlow::Continue(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_keeps_the_whole_line_when_it_fits_the_limit() {
+        let prefix = "x".repeat(40);
+        let line = format!("{prefix}needle{}", "y".repeat(20));
+        let (preview, highlight) = preview(&line, prefix.len(), prefix.len() + 6);
+        assert_eq!(preview, line);
+        assert_eq!(&preview[highlight], "needle");
+    }
+
+    #[test]
+    fn preview_only_elides_a_long_line_and_keeps_the_match() {
+        let prefix = "x".repeat(PREVIEW_BEFORE + 100);
+        let line = format!("{prefix}needle{}", "y".repeat(PREVIEW_CHARS));
+        let (preview, highlight) = preview(&line, prefix.len(), prefix.len() + 6);
+        assert!(preview.starts_with('…'));
+        assert_eq!(&preview[highlight], "needle");
+        assert!(preview.chars().count() <= PREVIEW_CHARS + 1);
+        // 匹配前仍保留满 PREVIEW_BEFORE 个字符，匹配正好接在其后。
+        let context: String = preview.chars().skip(1).take(PREVIEW_BEFORE).collect();
+        assert_eq!(context, "x".repeat(PREVIEW_BEFORE));
+        let matched: String = preview.chars().skip(1 + PREVIEW_BEFORE).take(6).collect();
+        assert_eq!(matched, "needle");
+    }
+
+    #[test]
+    fn preview_stops_at_the_limit_once_the_match_is_complete() {
+        let line = format!("needle{}", "y".repeat(PREVIEW_CHARS * 2));
+        let (preview, highlight) = preview(&line, 0, 6);
+        assert_eq!(&preview[highlight], "needle");
+        assert_eq!(preview.chars().count(), PREVIEW_CHARS);
+    }
 }

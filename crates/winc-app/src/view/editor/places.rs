@@ -467,7 +467,8 @@ fn draw_grouped_rows(app: &App, frame: &mut Frame<'_>, parts: &PickerParts, view
                 ui_text_small(frame, app, x, row, &dir, p.text_dim, clip);
             }
         } else {
-            let label = format!("{}:{}", place.line + 1, place.col.unwrap_or(0) + 1);
+            // 只显示行号；列号是匹配在该行的位置，在结果列表里既占宽度又不易理解，不再显示。
+            let label = hit_line_label(place);
             let x = ui_text_small(frame, app, row.x + 30.0, row, &label, p.text_muted, clip) + 12.0;
             let area = Rect::new(x, row.y, (right - x).max(0.0), row.h);
             frame.within(clip, |frame| draw_code(app, frame, place, area));
@@ -478,7 +479,9 @@ fn draw_grouped_rows(app: &App, frame: &mut Frame<'_>, parts: &PickerParts, view
 /// 在 `area` 中用编辑区的等宽字体绘制 `place` 那一行的代码：语法颜色调淡（[`CODE_ALPHA`]），
 /// 名字用正文色，铺上与查找结果相同的琥珀色圆角底。
 ///
-/// 一行放不下时从左边截掉一些（前面加「…」），保证名字露在可见范围内。
+/// 按可用宽度显示：整行放得下就完整绘制，不省略；放不下时，如果匹配的末尾仍在可见范围内，
+/// 从行尾截去超出部分并在末尾用「…」标出；否则从左侧省略到匹配处（前面加「…」），保证
+/// 匹配露在可见范围内。
 fn draw_code(app: &App, frame: &mut Frame<'_>, place: &Place, area: Rect) {
     draw_code_with(app, frame, place, area, CODE_ALPHA);
 }
@@ -494,6 +497,41 @@ pub(in crate::view) fn draw_code_with(
 ) {
     let highlight = app.place_highlight(place);
     draw_code_from(app, frame, place, (area, None), alpha, &highlight);
+}
+
+/// 按可用宽度决定搜索命中的预览该省略哪里：返回行首跳过的字符数和是否在末尾加「…」。
+///
+/// `widths` 是每个字符在等宽网格上的定点宽度，`mark` 是匹配的字符范围，`fit` 是可用宽度。
+/// 整段放得下时不省略；匹配的末尾超出宽度时从左侧跳过（省略匹配之前的内容），跳过时
+/// 「…」也要占一格；匹配从行首起已能露出、只是行尾放不下时，只在末尾加「…」。
+/// `scrollable` 为真表示这一行可以横向滚动，按原样绘制，不省略。
+fn window(
+    widths: &[usize],
+    mark: Option<&std::ops::Range<usize>>,
+    fit: usize,
+    scrollable: bool,
+) -> (usize, bool) {
+    let total: usize = widths.iter().sum();
+    let matched_end = mark.map_or(0, |mark| {
+        widths[..mark.end.min(widths.len())].iter().sum::<usize>()
+    });
+    let skip = match mark {
+        _ if scrollable => 0,
+        Some(mark) if matched_end > fit => {
+            // 「…」也占一格宽度：跳过之后，匹配末尾连同它仍须放得下。
+            let mut end = matched_end;
+            let mut skip = 0;
+            while skip < mark.start.min(widths.len()) && end + text::SUB > fit {
+                end -= widths[skip];
+                skip += 1;
+            }
+            skip
+        }
+        _ => 0,
+    };
+    // 只有匹配的末尾之后仍留得下一格「…」时，才在行尾加省略号；否则优先把匹配完整画到边界。
+    let tail = !scrollable && skip == 0 && total > fit && matched_end + text::SUB <= fit;
+    (skip, tail)
 }
 
 /// 使用原文的词法范围绘制预览行。
@@ -519,20 +557,11 @@ pub(in crate::view) fn draw_code_from(
         text::CellRule::plain(4).with_advance(app.metrics.advance),
     );
     let fit = app.metrics.text_x(0.0).units(area.w);
-    let skip = match place.marks.first() {
-        Some(_) if scroll.is_some() => 0,
-        Some(mark) => {
-            let mut end = widths[..mark.end.min(chars.len())].iter().sum::<usize>();
-            let mut skip = 0;
-            if end + 2 * text::SUB > fit {
-                while skip < mark.start.min(chars.len()) && end + 4 * text::SUB > fit {
-                    end -= widths[skip];
-                    skip += 1;
-                }
-            }
-            skip
-        }
-        _ => 0,
+    let (skip, tail) = window(&widths, place.marks.first(), fit, scroll.is_some());
+    let limit = if tail {
+        fit.saturating_sub(text::SUB)
+    } else {
+        fit
     };
     let origin = area.x - scroll.unwrap_or(0.0);
     let (ascent, descent) = (app.metrics.mono.ascent, app.metrics.mono.descent);
@@ -554,7 +583,13 @@ pub(in crate::view) fn draw_code_from(
             cells += width;
             (col, c, at, width)
         })
-        .take_while(|&(_, _, at, _)| x_of(at) <= area.right())
+        .take_while(|&(_, _, at, width)| {
+            if tail {
+                at + width <= limit
+            } else {
+                at <= limit
+            }
+        })
         .filter(|&(_, _, at, width)| x_of(at + width) >= area.x)
         .collect();
 
@@ -576,6 +611,18 @@ pub(in crate::view) fn draw_code_from(
         frame.cell_char(
             Font::mono(size),
             (x, baseline),
+            cell,
+            1,
+            '…',
+            p.text_dim,
+            area,
+        );
+    }
+    // 整行放不下但从行首起能露出匹配：末尾用「…」标出后面还有内容。
+    if tail && let Some(&(_, _, at, width)) = placed.last() {
+        frame.cell_char(
+            Font::mono(size),
+            (x_of(at + width), baseline),
             cell,
             1,
             '…',
@@ -611,9 +658,81 @@ pub(in crate::view) fn draw_code_from(
     }
 }
 
+/// 搜索结果行左侧的位置标签：只写行号（从 1 起），不附带匹配在该行的列号。
+fn hit_line_label(place: &Place) -> String {
+    (place.line + 1).to_string()
+}
+
 fn file_name(place: &Place) -> &str {
     place
         .relative
         .rsplit_once('/')
         .map_or(place.relative.as_str(), |(_, name)| name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 每个 ASCII 字符恰好占一个字符格。
+    const CELL: usize = text::SUB;
+
+    fn fit(cells: usize) -> usize {
+        cells * CELL
+    }
+
+    #[test]
+    fn preview_keeps_the_whole_line_when_it_fits() {
+        let widths = vec![CELL; 100];
+        assert_eq!(
+            window(&widths, Some(&(80..86)), fit(120), false),
+            (0, false)
+        );
+        // 匹配的末尾恰好到达宽度边界时，不省略。
+        assert_eq!(
+            window(&widths, Some(&(94..100)), fit(100), false),
+            (0, false)
+        );
+    }
+
+    #[test]
+    fn preview_skips_the_head_only_when_the_match_does_not_fit() {
+        let widths = vec![CELL; 100];
+        // 匹配在第 90..96 列，可用 50 列：跳过匹配之前的内容，让匹配末尾连同「…」放得下。
+        let (skip, tail) = window(&widths, Some(&(90..96)), fit(50), false);
+        assert!(skip > 0 && skip <= 90, "{skip}");
+        assert!(!tail);
+        // 跳过后留下的内容连同开头的「…」不超出可用宽度。
+        assert!(CELL + widths[skip..96].iter().sum::<usize>() <= fit(50));
+    }
+
+    #[test]
+    fn preview_marks_the_tail_only_when_the_head_still_shows_the_match() {
+        let widths = vec![CELL; 100];
+        assert_eq!(window(&widths, Some(&(10..16)), fit(50), false), (0, true));
+        // 没有匹配时也按整行是否放得下来决定是否标记尾部。
+        assert_eq!(window(&widths, None, fit(50), false), (0, true));
+        assert_eq!(window(&widths, None, fit(200), false), (0, false));
+    }
+
+    #[test]
+    fn scrollable_preview_never_elides() {
+        let widths = vec![CELL; 100];
+        assert_eq!(window(&widths, Some(&(90..96)), fit(50), true), (0, false));
+        assert_eq!(window(&widths, Some(&(10..16)), fit(50), true), (0, false));
+    }
+
+    #[test]
+    fn search_hit_label_shows_only_the_line_number() {
+        let place = Place {
+            path: "a.log".into(),
+            relative: "a.log".into(),
+            line: 41,
+            col: Some(7),
+            protocol_range: None,
+            preview: "needle".into(),
+            marks: vec![0..6],
+        };
+        assert_eq!(hit_line_label(&place), "42");
+    }
 }
