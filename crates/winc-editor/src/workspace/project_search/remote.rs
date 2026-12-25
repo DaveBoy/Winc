@@ -145,6 +145,10 @@ impl Walk {
                     self.run.budget.add_skipped(count);
                     None
                 }
+                Some(Record::Scanned(count)) => {
+                    self.run.budget.add_scanned(count);
+                    None
+                }
                 Some(Record::End { truncated, gave_up }) => {
                     if truncated {
                         self.run.budget.mark_truncated();

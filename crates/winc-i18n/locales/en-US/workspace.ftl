@@ -174,20 +174,20 @@ workspace-search-empty = Type to find in files
 workspace-search-no-folder = Open a folder to search all of its files
 workspace-search-hint-select = Select
 workspace-search-hint-open = Open
-workspace-search-summary = { $total ->
-        [one] { $total }{ $more } result
-       *[other] { $total }{ $more } results
-    } in { $files ->
+workspace-search-summary = { $files ->
         [one] { $files } file
        *[other] { $files } files
-    }
-workspace-search-summary-searching = { $total ->
+    } searched, { $total ->
         [one] { $total }{ $more } result
        *[other] { $total }{ $more } results
-    } in { $files ->
+    } found
+workspace-search-summary-searching = { $files ->
         [one] { $files } file
        *[other] { $files } files
-    }, searching…
+    } searched, { $total ->
+        [one] { $total }{ $more } result
+       *[other] { $total }{ $more } results
+    } found, searching…
 workspace-search-no-results = No results found
 workspace-search-no-results-hint = Try different keywords, or adjust the match options and filters
 workspace-search-no-results-hint-ignored = Try other keywords or match options. Ignored files aren’t searched; turn them on next to Exclude.

@@ -196,6 +196,11 @@ pub struct ProjectSearch {
     truncated: bool,
     stopped: bool,
     skipped: usize,
+    /// 本轮整体搜索已完成的已搜索文件数（个），包括没有匹配的文件。
+    ///
+    /// 搜索进行中时由 [`Self::scanned`] 再加上当前任务已搜索的数量；后台重新搜索个别文件
+    /// （[`Self::refresh_files`]）不改变它。
+    searched: usize,
     /// 见 [`Self::remote_failed`]。
     remote_failed: bool,
     error: Option<SearchError>,
@@ -379,6 +384,7 @@ impl ProjectSearch {
         self.truncated = false;
         self.stopped = false;
         self.skipped = 0;
+        self.searched = 0;
         self.remote_failed = false;
         self.error = None;
     }
@@ -430,6 +436,10 @@ impl ProjectSearch {
         if done && let Some(job) = &self.job {
             self.stopped |= job.run.manual_stop.load(Relaxed);
             self.skipped += job.run.budget.skipped();
+            // 只累计整体搜索；重新搜索一批文件是同一轮内的更新，不重复计数。
+            if job.refresh.is_none() {
+                self.searched += job.run.budget.scanned();
+            }
         }
         if let Some(job) = &mut self.job
             && let Some(refresh) = &mut job.refresh
@@ -487,9 +497,15 @@ impl ProjectSearch {
         }
     }
 
-    /// 返回正在进行的搜索在本机已搜索的文件数（个），远端主机上的文件不计入。
+    /// 返回本轮已搜索的文件数（个），包括没有匹配的文件、打开的文件，以及远端主机报告的
+    /// 已搜索文件数；搜索结束后仍保留，直到下一次搜索或 [`Self::clear`]。
     pub fn scanned(&self) -> usize {
-        self.job.as_ref().map_or(0, |job| job.run.budget.scanned())
+        self.searched
+            + self
+                .job
+                .as_ref()
+                .filter(|job| job.refresh.is_none())
+                .map_or(0, |job| job.run.budget.scanned())
     }
 
     /// 返回当前结果对应的条件；尚未搜索时返回 `None`。

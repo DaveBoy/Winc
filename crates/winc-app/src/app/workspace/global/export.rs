@@ -133,11 +133,6 @@ impl App {
     ) -> (String, Vec<Option<SearchEditorTarget>>) {
         use std::fmt::Write;
 
-        let files = engine
-            .results
-            .iter()
-            .filter(|f| !f.matches.is_empty())
-            .count();
         let total: usize = engine.results.iter().map(|f| f.matches.len()).sum();
         let more = if engine.is_truncated() || engine.gave_up() || engine.remote_failed() {
             "+"
@@ -146,7 +141,7 @@ impl App {
         };
         let summary = t!(
             "workspace-search-summary",
-            files = files,
+            files = engine.scanned(),
             total = total,
             more = more
         );

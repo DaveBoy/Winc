@@ -184,6 +184,40 @@ fn search_dialog_without_workspace_browses_and_remembers_directory() {
 }
 
 #[test]
+fn search_statistics_count_all_searched_files_not_only_files_with_hits() {
+    use winc_i18n::t;
+    let dir = search_folder("search-dialog-searched-count");
+    for i in 0..10 {
+        std::fs::write(
+            dir.join(format!("extra-{i}.log")),
+            format!("nothing to match {i}\n"),
+        )
+        .unwrap();
+    }
+    let mut app = app_with(&dir, false);
+    paint(&mut app);
+    app.open_search_dialog_with(Some("config".into()));
+    app.submit_search_dialog();
+    app.search_dialog.engine.wait();
+    app.poll_search_dialog(Instant::now());
+
+    let engine = &app.search_dialog.engine;
+    assert_eq!(engine.results.len(), 3);
+    assert_eq!(engine.total(), 8);
+    assert_eq!(engine.scanned(), 19);
+    let stats = app.search_dialog.query_statistics(0);
+    let expected = t!(
+        "workspace-search-summary",
+        files = 19usize,
+        total = 8usize,
+        more = ""
+    );
+    assert!(stats.starts_with(&expected), "{stats}");
+    assert!(!stats.contains("3 个文件中有"), "{stats}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn search_dialog_invalid_draft_preserves_results_and_file_scope_ignores_filters() {
     use crate::app::workspace::search_dialog::DialogPart;
     let dir = search_folder("search-dialog-form-invalid");

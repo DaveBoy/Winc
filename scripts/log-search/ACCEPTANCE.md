@@ -7,15 +7,17 @@
 - 主题：`colors.search.occurrence` 与 `colors.search.rulerOccurrence` 可单独配置，分别用于选中文字（或光标所在词）在其他位置的相同文本底色、滚动条标尺。日间/夜间默认 `occurrence` 的强调色透明度由 0.10/0.14 提高到 0.24/0.32，更醒目，且不影响 `selection`、`search.match`、`search.current`。复制主题时保留用户设置，未设置的旧主题继续继承基础主题。
 - 底部结果：命中行的位置标签只显示行号，去掉匹配列号；单行命中按显示宽度决定是否省略，能完整放下时不再出现「…」，放不下时在末尾或匹配之前用「…」标出。搜索阶段保留匹配前最多 256 个字符、之后到 512 个字符，替代原来的匹配前 24 个字符固定截断。
 - 侧栏：左侧面板顶部只保留文件树页签，不再有搜索页签；Ctrl+Shift+F 的弹窗搜索不变，侧栏搜索面板仍供「在文件中替换」、查找引用等入口使用。
+- 统计文案：顶部从「N 个文件中有 M 个结果」改为「已搜索 N 个文件，找到 M 个结果」。N 是本轮已搜索文件数（含没有匹配的文件、打开的文件和远端服务进程报告的文件数），不再是有命中的文件数；搜索结束后仍保留，后台重搜个别文件不重复计数。远端队列的 `Record::Scanned` 随搜索结束报告该数量（需要同版本服务进程）。
 
 ## V4 验证
 
-- `cargo test --locked -p winc-app --lib -- --test-threads=1`：564 passed，6 ignored，0 failed。
+- `cargo test --locked -p winc-app --lib -- --test-threads=1`：565 passed，6 ignored，0 failed。
 - `cargo test --locked -p winc-theme --lib`：15 passed。
 - `cargo test --locked -p winc-search --lib`：17 passed。
-- `cargo test --locked -p winc-editor --lib project_search`：16 passed。
+- `cargo test --locked -p winc-editor --lib project_search`：17 passed。
+- `cargo test --locked -p winc-i18n --lib`：3 passed。
 - `cargo fmt --all -- --check`、`cargo check --locked -p winc-app` 通过。
-- 新增单测：主题 occurrence 覆盖/继承 2 项，预览保留与高亮 3 项，预览省略判定与行号标签 5 项。
+- 新增单测：主题 occurrence 覆盖/继承 2 项，预览保留与高亮 3 项，预览省略判定与行号标签 5 项；已搜索文件数在无匹配文件、结束后保留、重新搜索、后台重搜与清空下的计数 1 项，搜索弹窗顶部统计 1 项，远端 `Scanned` 编解码及计数并入现有 host 测试。
 - 离屏渲染快照 `Winc-release/V4-preview/v4-results.png` 确认底部命中行只显示行号，选中 `ERROR` 时其他 `ERROR` 的底色更清楚。
 
 ## V3 完成项

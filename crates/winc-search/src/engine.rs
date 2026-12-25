@@ -188,6 +188,11 @@ impl Budget {
         self.scanned.load(Relaxed)
     }
 
+    /// 合并远端主机报告的已搜索文件数（个），包括没有匹配的文件。
+    pub fn add_scanned(&self, count: usize) {
+        self.scanned.fetch_add(count, Relaxed);
+    }
+
     /// 无法遍历的条目和未能按文本搜索的文件数，不含被过滤或正常零匹配的文件。
     pub fn skipped(&self) -> usize {
         self.skipped.load(Relaxed)

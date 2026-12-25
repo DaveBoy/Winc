@@ -792,3 +792,42 @@ fn open_files_and_untitled_documents_are_searched_alone() {
     assert_eq!(files(&alone), [label("src/lib.rs"), label("src/main.rs")]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn scanned_counts_files_without_matches_and_survives_refresh() {
+    let dir = scratch("scanned-files");
+    for i in 0..10 {
+        write(&dir, &format!("logs/miss-{i}.log"), b"nothing to see\n");
+    }
+    write(&dir, "logs/hit.log", b"left needle right\n");
+    // 不符合「包含」的文件不参与搜索，不计入。
+    write(&dir, "notes.md", b"needle\n");
+    let q = Query {
+        include: "*.log".into(),
+        ..query("needle")
+    };
+    let mut found = ProjectSearch::default();
+    found.start(&dir, &q, Vec::new(), || {});
+    found.wait();
+    // 只有 1 个文件命中，但 11 个文件都搜索过（含 10 个没有匹配的文件）。
+    assert_eq!(found.results.len(), 1);
+    assert_eq!(found.total(), 1);
+    assert_eq!(found.scanned(), 11);
+
+    // 重新搜索后从头计数；后台重新搜索个别文件不改变这一轮的已搜索数。
+    found.start(&dir, &q, Vec::new(), || {});
+    found.wait();
+    assert_eq!(found.scanned(), 11);
+    found.refresh_file(&dir.join("logs/hit.log"), None);
+    assert_eq!(found.scanned(), 11);
+    assert_eq!(found.total(), 1);
+    found.refresh_files([(dir.join("logs/hit.log"), None)]);
+    assert_eq!(found.scanned(), 11);
+    found.wait();
+    assert_eq!(found.scanned(), 11);
+    assert_eq!(found.total(), 1);
+
+    found.clear();
+    assert_eq!(found.scanned(), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}

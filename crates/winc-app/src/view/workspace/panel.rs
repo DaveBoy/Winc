@@ -462,7 +462,7 @@ fn reveal(band: Rect) -> Rect {
     Rect::new(band.x, band.y, band.w, band.h + 1.0)
 }
 
-/// 绘制结果统计行：显示「3 个文件中有 12 个结果」等统计，或搜索中、没有结果、出错的状态。
+/// 绘制结果统计行：显示「已搜索 11 个文件，找到 12 个结果」等统计，或搜索中、没有结果、出错的状态。
 ///
 /// 没有内容时这一行不占空间（`parts.summary` 高度为 0），不绘制。
 fn draw_summary(app: &App, frame: &mut Frame<'_>, parts: &PanelParts) {
@@ -473,7 +473,7 @@ fn draw_summary(app: &App, frame: &mut Frame<'_>, parts: &PanelParts) {
     let g = &app.panels.global;
     let engine = &g.engine;
     let row = parts.summary;
-    let files = engine.results.len();
+    let files = engine.scanned();
     let total = engine.total();
     let searching = engine.is_running() || g.due.is_some();
 

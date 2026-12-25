@@ -68,7 +68,7 @@ fn statistics(engine: &ProjectSearch) -> String {
     use winc_i18n::t;
     let mut parts = vec![t!(
         "workspace-search-summary",
-        files = engine.results.len(),
+        files = engine.scanned(),
         total = engine.total(),
         more = ""
     )];

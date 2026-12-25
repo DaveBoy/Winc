@@ -36,6 +36,12 @@ fn shallow_request_and_unsearched_count_round_trip() {
         read_record(&mut bytes.as_slice()).unwrap(),
         Some(Record::Unsearched(17))
     );
+    let mut bytes = Vec::new();
+    write_record(&mut bytes, &Record::Scanned(23)).unwrap();
+    assert_eq!(
+        read_record(&mut bytes.as_slice()).unwrap(),
+        Some(Record::Scanned(23))
+    );
 }
 
 #[test]
@@ -121,6 +127,12 @@ fn serving_searches_the_tree_and_reports_skipped_files() {
             gave_up: false
         }
     );
+    let scanned = records.iter().find_map(|record| match record {
+        Record::Scanned(count) => Some(*count),
+        _ => None,
+    });
+    assert_eq!(scanned, Some(2), "{records:?}");
+    records.retain(|record| !matches!(record, Record::Scanned(_)));
     records.sort_by_key(|record| matches!(record, Record::File { .. }));
     assert_eq!(records.len(), 2, "{records:?}");
     assert_eq!(records[0], Record::Skipped(0));

@@ -138,6 +138,8 @@ pub enum Record {
     },
     /// 遍历到了 [`Request::skip`] 中的第几个文件。
     Skipped(usize),
+    /// 远端已搜索的文件数（个），包括没有匹配、被跳过而由本机按内存内容搜索的文件。
+    Scanned(usize),
     /// 未能遍历或搜索的条目数，与未保存文档的 `Skipped` 分开计数。
     Unsearched(usize),
     /// 搜索结束；`truncated` 表示达到了上限，`gave_up` 表示有行因正则回溯过多而放弃。
@@ -247,6 +249,9 @@ pub fn write_record(output: &mut impl Write, record: &Record) -> io::Result<()> 
         Record::Unsearched(count) => {
             out.u8(3).u64(*count as u64);
         }
+        Record::Scanned(count) => {
+            out.u8(4).u64(*count as u64);
+        }
         Record::End { truncated, gave_up } => {
             out.u8(2).flag(*truncated).flag(*gave_up);
         }
@@ -326,6 +331,7 @@ pub fn read_record(input: &mut impl Read) -> io::Result<Option<Record>> {
         }
         1 => Record::Skipped(input.usize()?),
         3 => Record::Unsearched(input.usize()?),
+        4 => Record::Scanned(input.usize()?),
         2 => Record::End {
             truncated: input.flag()?,
             gave_up: input.flag()?,
@@ -582,6 +588,10 @@ pub fn serve(request: &Request, output: impl Write + Send) -> io::Result<()> {
     };
     if budget.skipped() > 0 {
         send(&Record::Unsearched(budget.skipped()))
+            .map_err(|()| io::Error::from(io::ErrorKind::BrokenPipe))?;
+    }
+    if budget.scanned() > 0 {
+        send(&Record::Scanned(budget.scanned()))
             .map_err(|()| io::Error::from(io::ErrorKind::BrokenPipe))?;
     }
     send(&end).map_err(|()| io::Error::from(io::ErrorKind::BrokenPipe))

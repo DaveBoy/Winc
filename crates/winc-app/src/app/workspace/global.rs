@@ -1186,6 +1186,20 @@ fn open_search_results_in_editor_preserves_full_lines_and_deduplicates_matches()
         winc_config::Config::default(),
     );
     app.panels.global.query.set_text("ERROR");
+    // 先实际搜索这两个文件，使本轮已搜索文件数为 2；下面再换成合成的结果来验证导出排版
+    // （含磁盘上已不存在的 missing.log）。
+    std::fs::write(dir.path().join("other.log"), "没有匹配\n").unwrap();
+    app.panels.global.engine.start(
+        dir.path(),
+        &winc_editor::Query {
+            text: "ERROR".into(),
+            ..Default::default()
+        },
+        Vec::new(),
+        || {},
+    );
+    app.panels.global.engine.wait();
+    assert_eq!(app.panels.global.engine.scanned(), 2);
     app.panels.global.engine.results = vec![
         FileResult {
             path: app_log,
