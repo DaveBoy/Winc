@@ -6,7 +6,8 @@ param(
   [string]$SampleRoot = 'D:\WincPerfSamples',
   [string]$Output = 'D:\WincPerfReport',
   [ValidateRange(256,16384)][int]$LargeMiB = 256,
-  [int]$Rounds = 5
+  [int]$Rounds = 5,
+  [switch]$SkipBuild
 )
 $ErrorActionPreference = 'Stop'
 if ($Rounds -lt 5) { throw '至少需要五轮' }
@@ -16,10 +17,13 @@ foreach ($tree in @($Baseline,$Development)) {
 New-Item -ItemType Directory -Force -Path $SampleRoot,$Output | Out-Null
 $SampleRoot=Join-Path (Resolve-Path $SampleRoot).Path ([guid]::NewGuid().ToString('N'))
 $source = Join-Path $PSScriptRoot 'log_perf.rs'
+$tools = @()
   foreach ($tree in @($Baseline,$Development)) {
-    Write-Host "构建 Release 示例：$tree"
     Push-Location $tree
     try {
+      $tools += "$tree Rust=$(rustc -Vv)"
+      if ($SkipBuild) { continue }
+      Write-Host "构建 Release 示例：$tree"
       $example = New-Item -ItemType Directory -Force -Path 'crates\winc-editor\examples'
       $dest = Join-Path $example.FullName 'log_perf.rs'
       [IO.File]::Copy($source,$dest,$false)
@@ -46,7 +50,7 @@ $source = Join-Path $PSScriptRoot 'log_perf.rs'
     "RAM_GiB=$([math]::Round($meta.CsTotalPhysicalMemory/1GB,2))", "SampleRoot=$SampleRoot",
     "LargeMiB=$LargeMiB", "Rounds=$Rounds", "CargoBuild=--release --locked -p winc-editor --example log_perf",
     "Filesystem=$((Get-Volume -DriveLetter ((Split-Path -Qualifier $SampleRoot).TrimEnd(':'))).FileSystem)",
-    "Disk=$((Get-CimInstance Win32_DiskDrive).Model -join '; ')", "Rust=$(rustc -Vv)",
+    "Disk=$((Get-CimInstance Win32_DiskDrive).Model -join '; ')", $tools,
     "Baseline=$Baseline $(git -C $Baseline rev-parse HEAD)", "Development=$Development $(git -C $Development rev-parse HEAD)",
     "BaseExe=$((Get-FileHash $baseExe).Hash)", "DevExe=$((Get-FileHash $devExe).Hash)",
     'CachePolicy=同一磁盘缓存；每轮交错基线/开发版，未清理系统页缓存'
