@@ -144,8 +144,11 @@ impl SidebarView {
     }
 }
 
-/// 总是有的两个侧栏视图。
-pub const BASE_VIEWS: [SidebarView; 2] = [SidebarView::Files, SidebarView::Search];
+/// 总是有的侧栏视图。
+///
+/// 全局搜索已改为 Ctrl+Shift+F 的弹窗，顶部页签只保留文件树；[`SidebarView::Search`] 仍作为
+/// 内部视图存在（在文件中替换、查找引用等会显示它），但不再有页签。
+pub const BASE_VIEWS: [SidebarView; 1] = [SidebarView::Files];
 
 /// 返回窗口左端窗口按钮右侧第一个按钮的左边缘：侧栏收起时是侧栏开关，展开时是侧栏顶部的「文件」
 /// 切换。

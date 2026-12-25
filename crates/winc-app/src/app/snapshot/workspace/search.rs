@@ -159,11 +159,13 @@ fn global_search_finds_opens_and_replaces() {
     let mut app = app_with(&dir, false);
     paint(&mut app);
 
-    // 点击侧栏顶部的「搜索」：侧栏切换为搜索面板，焦点在查找输入框，文件树高度变为 0。
-    let (search_tab, _) = app.sidebar_tabs().nth(1).unwrap();
-    app.on_mouse_move(search_tab.x + 4.0, search_tab.y + 4.0);
-    assert_eq!(app.pointer.hover, Hover::ViewTab(SidebarView::Search));
-    app.on_mouse_down(MouseButton::Left);
+    // 侧栏顶部不再有搜索页签；搜索已改为 Ctrl+Shift+F 的弹窗，但侧栏搜索面板仍保留给替换、
+    // 查找引用等入口使用。直接切到搜索面板，打开后的聚焦和排版与原入口一致。
+    assert!(
+        app.sidebar_tabs()
+            .all(|(_, view)| view != SidebarView::Search)
+    );
+    app.show_global_search(false, None);
     assert_eq!(app.panels.sidebar.view, SidebarView::Search);
     assert_eq!(app.focus, Focus::GlobalQuery);
     assert_eq!(app.layout.tree.h, 0.0);
