@@ -370,7 +370,6 @@ fn search_dialog_preview_horizontal_scrollbar_drags_to_scroll() {
     app.open_search_dialog();
     app.search_dialog.query.set_text("needle");
     app.submit_search_dialog();
-    app.open_search_dialog_with(None);
     app.search_dialog.engine.wait();
     app.poll_search_dialog(Instant::now());
     paint(&mut app);
@@ -411,51 +410,47 @@ fn search_dialog_preview_horizontal_scrollbar_drags_to_scroll() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// 浮动查找对话框中直接提供「复制全部匹配行」和「在编辑器中打开结果」按钮，无需先停靠到底部。
 #[test]
-fn floating_search_dialog_exposes_copy_all_and_open_in_editor_buttons() {
+fn compact_form_grows_only_for_fields_and_keeps_results_in_dock() {
     use crate::app::workspace::search_dialog::DialogPart;
-
-    let dir = search_folder("search-dialog-export");
-    let mut app = app_with(&dir, false);
+    let mut app = blank_app(false);
+    app.editor
+        .open_untitled_with("test.log", "error one\nerror two");
     paint(&mut app);
-    app.open_search_dialog();
-    app.search_dialog.query.set_text("config");
+    app.open_search_dialog_with(Some("error".into()));
+    app.press_search_dialog(DialogPart::Scope(2), 0.0, 0.0);
+    let compact = app.search_dialog_parts();
+    assert!(compact.card.h < 150.0);
+    assert!(compact.query_row.right() < compact.search.x);
+    assert!(app.search_results_extent().is_none());
+    app.press_search_dialog(DialogPart::Scope(1), 0.0, 0.0);
+    app.toggle_search_mask();
+    let full = app.search_dialog_parts();
+    assert!(full.card.h > compact.card.h && full.card.h < 280.0);
+    assert!(full.exclude.bottom() < full.hint.y && full.hint.bottom() < full.card.bottom());
+    app.press_search_dialog(DialogPart::Scope(2), 0.0, 0.0);
+    assert_eq!(app.search_dialog_rect().h, compact.card.h);
     app.submit_search_dialog();
-    app.open_search_dialog_with(None);
     app.search_dialog.engine.wait();
     app.poll_search_dialog(Instant::now());
+    app.open_search_dialog_with(None);
     paint(&mut app);
-
-    let parts = app.search_dialog_parts();
+    let dock = app.docked_parts().unwrap();
+    assert_eq!(app.search_results_extent().unwrap().0.y, dock.list.list.y);
     assert_eq!(
-        app.search_dialog_part_at(
-            parts.copy_all.x + parts.copy_all.w / 2.0,
-            parts.copy_all.y + parts.copy_all.h / 2.0,
-        ),
+        app.docked_part_at(dock.copy_all.x + 2.0, dock.copy_all.y + 2.0),
         Some(DialogPart::CopyAll)
     );
-    assert_eq!(
-        app.search_dialog_part_at(
-            parts.open_in_editor.x + parts.open_in_editor.w / 2.0,
-            parts.open_in_editor.y + parts.open_in_editor.h / 2.0,
-        ),
-        Some(DialogPart::OpenInEditor)
+    app.close_search_dialog();
+    app.press_docked_search(DialogPart::OpenInEditor, 0.0, 0.0);
+    assert!(
+        app.editor
+            .active()
+            .unwrap()
+            .text_range(0, usize::MAX)
+            .unwrap()
+            .contains("error two")
     );
-
-    // 点击「在编辑器中打开结果」：关闭对话框并打开整理好的搜索结果标签页。
-    app.press_search_dialog(
-        DialogPart::OpenInEditor,
-        parts.open_in_editor.x + 1.0,
-        parts.open_in_editor.y + 1.0,
-    );
-    assert!(!app.search_dialog.open);
-    let active = app.editor.active().expect("results tab should be active");
-    assert!(active.path.is_none());
-    let text = active.text_range(0, usize::MAX).unwrap();
-    assert!(text.contains("config"));
-
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

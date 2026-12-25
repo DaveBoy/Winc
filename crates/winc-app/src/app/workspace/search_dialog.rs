@@ -1,11 +1,4 @@
-//! 在文件中查找的对话框：标题行是标题、结果统计，右端是范围（项目、目录、当前文件或打开的文件）、「在底
-//! 部显示」和关闭按钮。下面依次是查询框（右端是搜索选项和「过滤」）、文件掩码和「排除」、各处匹配和
-//! 选中处的上下文。拖动标题行的空白处移动、拖动边缘改变大小，按 Esc、关闭按钮或打开一处结果时关闭。
-//!
-//! 「在面板中显示」把结果放进面板的「搜索」标签：顶部一行是查询和结果统计，左边是各处匹配，右边是
-//! 选中处的上下文，与对话框共用查询、结果和选中项；面板标题栏上的「在对话框中打开」回到对话框。
-//! 位置浮窗（书签、用法、定义）中按 `⌘↩` 把条目放进面板，每种条目一个标签，与「搜索」标签并列。
-
+//! 搜索弹窗只编辑条件；结果列表、上下文和导出操作归停靠面板。
 mod dock;
 mod groups;
 pub(crate) use groups::ResultRow;
@@ -24,9 +17,9 @@ use super::*;
 use crate::app::editor::definition::{Place, Places, PlacesKind};
 use winc_layout::{PanelButton, PickerParts};
 
-/// 对话框中输入框和预览标题行的高度（逻辑像素）。
+/// 表单输入框及提示行的高度（逻辑像素）。
+const HINT_H: f32 = 24.0;
 const FIELD_H: f32 = 28.0;
-const PREVIEW_HEAD: f32 = 30.0;
 /// 卡片顶边到标题行里按钮的距离（逻辑像素）；标题行下面、输入框下面也留这么多。
 const INSET: f32 = 12.0;
 /// 卡片左右两边到内容的距离（逻辑像素），同其他对话框：输入框的边框、列表和预览中选中一行的
@@ -56,9 +49,7 @@ pub(crate) fn search_scope_labels() -> [&'static str; 4] {
 pub(crate) const PREVIEW_PAD: f32 = 4.0;
 /// 边缘上可以拖动改变大小的宽度（逻辑像素）。
 const EDGE: f32 = 6.0;
-/// 对话框的默认大小和最小大小（逻辑像素）。
-const DEFAULT_SIZE: (f32, f32) = (760.0, 600.0);
-const MIN_SIZE: (f32, f32) = (520.0, 360.0);
+const MIN_WIDTH: f32 = 520.0;
 
 /// 对话框中可以点击的部位。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,13 +122,10 @@ pub(crate) struct DialogParts {
     pub card: Rect,
     /// 标题行：按住可以拖动对话框，从卡片顶边到 `bar` 的下沿。
     pub header: Rect,
-    /// 标题行里放标题、结果统计和按钮的一条：左边是标题和结果统计，右端依次是范围、「在底部
-    /// 显示」和关闭按钮。
+    /// 标题、范围和窗口操作。
     pub bar: Rect,
     pub close: Rect,
     pub dock: Rect,
-    pub open_in_editor: Rect,
-    pub copy_all: Rect,
     /// 范围左边的「停止搜索」，没有搜索在进行时宽度为 0。
     pub stop: Rect,
     /// 范围分段控件的底槽和其中的四段（整个项目、目录、当前文件、打开的文件）。
@@ -159,11 +147,6 @@ pub(crate) struct DialogParts {
     /// 「排除」的输入框和其中靠右的「搜索被忽略的文件」，隐藏时高度为 0。
     pub exclude: Rect,
     pub ignored_toggle: Rect,
-    /// 结果列表，按快速打开面板的行排布。
-    pub list: PickerParts,
-    /// 预览的标题行（文件名和所在目录）和代码区。
-    pub preview_head: Rect,
-    pub preview: Rect,
 }
 
 /// 在文件中查找的对话框的状态；关闭后保留，下次打开沿用位置、大小、查询、选项和结果。
@@ -642,16 +625,8 @@ impl App {
             self.request_redraw();
         }
         self.sync_search_dialog(false);
-        // 列表显示在对话框里或辅助栏中时，推算看得到的各行的高亮状态。
-        let list = match self.docked_parts() {
-            Some(dock) if self.search_dialog.docked => Some(dock.list.list),
-            _ => self
-                .search_dialog
-                .open
-                .then(|| self.search_dialog_body_parts().list.list),
-        };
-        if let Some(list) = list {
-            self.advance_row_states(list.h);
+        if let Some(dock) = self.docked_parts() {
+            self.advance_row_states(dock.list.list.h);
         }
         running.then_some(now + crate::app::GLOBAL_POLL)
     }
@@ -869,30 +844,35 @@ impl App {
             return;
         }
         let index = self.search_dialog.selectable(index.min(count - 1));
-        let list = self.shown_list();
+        let height = self
+            .docked_parts()
+            .map_or(f32::INFINITY, |dock| dock.list.list.h);
         let d = &mut self.search_dialog;
         d.picked |= index != d.selected;
         d.selected = index;
         let top = d.selected_row() as f32 * PICKER_ROW;
         if top < d.scroll {
             d.scroll = top;
-        } else if top + PICKER_ROW > d.scroll + list.list.h {
-            d.scroll = top + PICKER_ROW - list.list.h;
+        } else if top + PICKER_ROW > d.scroll + height {
+            d.scroll = top + PICKER_ROW - height;
         }
         self.request_redraw();
     }
 
     /// 结果列表一页的行数。
     pub(in crate::app) fn search_dialog_page(&self) -> usize {
-        let list = self.shown_list().list;
-        ((list.h / PICKER_ROW).floor() as usize)
+        let height = self.docked_parts().map_or(0.0, |dock| dock.list.list.h);
+        ((height / PICKER_ROW).floor() as usize)
             .saturating_sub(1)
             .max(1)
     }
 
     /// 滚动结果列表 `dy`（逻辑像素，向下为正）。
     pub(in crate::app) fn scroll_search_dialog(&mut self, dy: f32) {
-        let list = self.shown_list().list;
+        let Some(dock) = self.docked_parts() else {
+            return;
+        };
+        let list = dock.list.list;
         let d = &mut self.search_dialog;
         let max = (d.row_count() as f32 * PICKER_ROW - list.h).max(0.0);
         d.scroll = (d.scroll + dy).clamp(0.0, max);
@@ -942,30 +922,29 @@ impl App {
     /// 返回对话框的位置：拖动或改过大小后用记下的位置，否则在窗口中居中；都限制在窗口内。
     pub(crate) fn search_dialog_rect(&self) -> Rect {
         let window = self.layout.window;
-        let rect = self.search_dialog.frame.unwrap_or_else(|| {
-            let (w, h) = DEFAULT_SIZE;
-            let (w, h) = (w.min(window.w - 48.0), h.min(window.h - 96.0));
+        let d = &self.search_dialog;
+        let rows = 1
+            + usize::from(d.scope == SearchScope::Directory)
+            + 2 * usize::from(d.filters_visible());
+        let h = 2.0 * INSET
+            + winc_theme::BUTTON
+            + rows as f32 * (FIELD_H + winc_theme::DIALOG_GAP)
+            + HINT_H;
+        let mut rect = d.frame.unwrap_or_else(|| {
+            let w = 680.0_f32.min(window.w - 48.0);
             let x = window.x + (window.w - w) / 2.0;
             let y = (self.layout.editor.y + 24.0).min(window.bottom() - h - 24.0);
             Rect::new(x, y, w, h)
         });
+        rect.h = h;
         clamp_dialog(rect, window)
     }
 
     /// 返回对话框各部件的位置。
-    ///
-    /// 左右两边对齐在 [`SIDE`]：输入框的边框、列表和预览中选中一行的底色、标题的左边和关闭按钮
-    /// 里叉的右边；输入的文字、列表和预览的图标在它往里的同一列（[`TEXT_X`]）。顶边到标题行、
-    /// 标题行到输入框、输入框到列表都隔 [`INSET`]。
     pub(crate) fn search_dialog_parts(&self) -> DialogParts {
         let fonts = self.fonts();
         let font = cpui_render::Font::ui(self.fonts.ui_small);
         self.search_dialog_parts_with(|label| fonts.measure(font, label))
-    }
-
-    /// 仅读取不依赖范围分段宽度的区域（列表、预览等），避免重复测量文字或在绘制帧内借用字体系统。
-    pub(super) fn search_dialog_body_parts(&self) -> DialogParts {
-        self.search_dialog_parts_with(|_| 0.0)
     }
 
     /// 用调用方提供的文字测量函数计算对话框各部件的位置（绘制帧内须经 `frame.measure` 测量）。
@@ -973,15 +952,9 @@ impl App {
         &self,
         mut measure: impl FnMut(&str) -> f32,
     ) -> DialogParts {
-        use crate::app::PICKER_PAD;
         use winc_theme::{BUTTON, BUTTON_GAP, DIALOG_GAP};
         let card = self.search_dialog_rect();
         let row = |y: f32, h: f32| Rect::new(card.x, y, card.w, h);
-        // 列表、预览按快速打开面板的行排：行的底色从行内缩进 6，这里让行本身缩进 `SIDE - 6`。
-        let lane = |y: f32, h: f32| {
-            let inset = SIDE - ROW_INSET;
-            Rect::new(card.x + inset, y, (card.w - 2.0 * inset).max(0.0), h)
-        };
         let (x, w) = (card.x + SIDE, (card.w - 2.0 * SIDE).max(0.0));
 
         // 标题行（按住可以拖动）从卡片顶边算起，标题和按钮在离顶边 `INSET` 的一条里；右端从右
@@ -989,19 +962,15 @@ impl App {
         let header = row(card.y, INSET + BUTTON);
         let bar = row(card.y + INSET, BUTTON);
         let button = |right: f32| Rect::new(right - BUTTON, bar.y, BUTTON, BUTTON);
-        // 叉的右边对齐在 `SIDE`，按钮的悬停底色伸进边距；右端从右往左：关闭、「在底部显示」、
-        // 「在编辑器中打开结果」、「复制全部匹配行」、范围。
         let close = button(card.right() - SIDE + (BUTTON - CLOSE_MARK) / 2.0);
         let dock = button(close.x - BUTTON_GAP);
-        let open_in_editor = button(dock.x - BUTTON_GAP);
-        let copy_all = button(open_in_editor.x - BUTTON_GAP);
         let mut widths = search_scope_labels().map(|label| {
             (measure(label) + SEGMENT_PAD * 2.0)
                 .ceil()
                 .max(SEGMENT_MIN_W)
         });
         // 左边留出「停止搜索」的位置。
-        let max_inner = (copy_all.x - 8.0 - (card.x + SIDE) - 4.0 - 8.0 - BUTTON).max(0.0);
+        let max_inner = (dock.x - 8.0 - (card.x + SIDE) - 4.0 - 8.0 - BUTTON).max(0.0);
         let sum: f32 = widths.iter().sum();
         if sum > max_inner && sum > 0.0 {
             let scale = max_inner / sum;
@@ -1009,7 +978,7 @@ impl App {
         }
         let track_w = widths.iter().sum::<f32>() + 4.0;
         let track = Rect::new(
-            copy_all.x - 8.0 - track_w,
+            dock.x - 8.0 - track_w,
             bar.y + (bar.h - FIELD_H) / 2.0,
             track_w,
             FIELD_H,
@@ -1027,15 +996,24 @@ impl App {
         });
 
         // 查询框内靠右依次是三个开关和「过滤」，都是正方形。
-        let query_row = Rect::new(x, bar.bottom() + DIALOG_GAP, w, FIELD_H);
+        let search_w = (measure(winc_i18n::t!("workspace-search-placeholder")) + 42.0)
+            .max(80.0)
+            .min(w * 0.28);
+        let search = Rect::new(
+            x + w - search_w,
+            bar.bottom() + DIALOG_GAP,
+            search_w,
+            FIELD_H,
+        );
+        let query_row = Rect::new(x, search.y, (w - search_w - DIALOG_GAP).max(0.0), FIELD_H);
         let side = FIELD_H - 6.0;
         let square = |right: f32| Rect::new(right - side, query_row.y + 3.0, side, side);
-        let search = square(query_row.right() - 3.0);
+        let controls_end = query_row.right() - 3.0;
         let d = &self.search_dialog;
         let mask_toggle = if d.scope == SearchScope::File {
-            Rect::new(search.x, search.y, 0.0, 0.0)
+            Rect::new(controls_end, search.y, 0.0, 0.0)
         } else {
-            square(search.x - BUTTON_GAP)
+            square(controls_end)
         };
         let regex = square(mask_toggle.x - BUTTON_GAP);
         let word = square(regex.x - BUTTON_GAP);
@@ -1067,40 +1045,18 @@ impl App {
         let gap = if mask_h > 0.0 { DIALOG_GAP } else { 0.0 };
         let exclude = Rect::new(x, mask.bottom() + gap, w, mask_h);
         let ignored_toggle = match mask_h > 0.0 && d.tree_scope() {
-            true => Rect::new(search.x, exclude.y + 3.0, side, side),
+            true => Rect::new(exclude.right() - side - 3.0, exclude.y + 3.0, side, side),
             false => Rect::new(exclude.right() - 8.0, exclude.y, 0.0, 0.0),
         };
         let fields = if mask_h > 0.0 { exclude } else { main };
-        let hint = Rect::new(x, fields.bottom() + 3.0, w, 21.0);
+        let hint = Rect::new(x, fields.bottom() + 3.0, w, HINT_H - 3.0);
 
-        // 输入框下面隔一条分隔线是各处匹配，再下面是预览，一直到卡片底边：预览同编辑区一样，
-        // 放不下的最后一行露出一部分，底下不留成段的空白。
-        let top = hint.bottom() + 4.0;
-        let bottom = card.bottom() - RADIUS_CARD / 2.0;
-        // 列表和预览平分剩下的高度；列表放整数行，不露出半行，零头归预览。
-        let rows = (((bottom - top) / 2.0 - 2.0 * PICKER_PAD) / PICKER_ROW)
-            .floor()
-            .max(1.0);
-        let list_h = rows * PICKER_ROW + 2.0 * PICKER_PAD;
-        let list = PickerParts {
-            bar: lane(top, 0.0),
-            actions: lane(top, 0.0),
-            list: lane(top + PICKER_PAD, (list_h - 2.0 * PICKER_PAD).max(0.0)),
-            footer: lane(top + list_h, 0.0),
-        };
-        let preview_head = lane(top + list_h, PREVIEW_HEAD);
-        let preview = lane(
-            preview_head.bottom(),
-            (bottom - preview_head.bottom()).max(0.0),
-        );
         DialogParts {
             card,
             header,
             bar,
             close,
             dock,
-            open_in_editor,
-            copy_all,
             stop,
             track,
             scopes,
@@ -1116,20 +1072,12 @@ impl App {
             mask,
             exclude,
             ignored_toggle,
-            list,
-            preview_head,
-            preview,
         }
     }
 
-    /// 对话框和辅助栏中较大的预览区放得下的行数。
+    /// 只为停靠面板加载预览。
     pub(crate) fn search_dialog_preview_lines(&self) -> usize {
-        let dialog = self
-            .search_dialog
-            .open
-            .then(|| self.search_dialog_body_parts().preview.h);
-        let dock = self.docked_parts().map(|dock| dock.preview.h);
-        let h = dialog.into_iter().chain(dock).fold(0.0, f32::max) - 2.0 * PREVIEW_PAD;
+        let h = self.docked_parts().map_or(0.0, |dock| dock.preview.h) - 2.0 * PREVIEW_PAD;
         // 最后一行可能只露出一部分，也要取来（见 `draw_context`）。
         (h / self.fonts.line_height).ceil().max(1.0) as usize
     }
@@ -1159,10 +1107,10 @@ impl App {
                 0
             }
         };
-        let edge = (
-            side(x, card.x, card.right()),
-            side(y, card.y, card.bottom()),
-        );
+        if y < card.y || y > card.bottom() {
+            return None;
+        }
+        let edge = (side(x, card.x, card.right()), 0);
         if edge != (0, 0) {
             return Some(DialogPart::Edge(edge.0, edge.1));
         }
@@ -1180,12 +1128,6 @@ impl App {
         }
         if parts.dock.contains(x, y) {
             return Some(DialogPart::Dock);
-        }
-        if parts.open_in_editor.contains(x, y) {
-            return Some(DialogPart::OpenInEditor);
-        }
-        if parts.copy_all.contains(x, y) {
-            return Some(DialogPart::CopyAll);
         }
         if parts.stop.contains(x, y) {
             return Some(DialogPart::Stop);
@@ -1216,12 +1158,6 @@ impl App {
         }
         if parts.header.contains(x, y) {
             return Some(DialogPart::Title);
-        }
-        let row = parts
-            .list
-            .row_at(y, winc_layout::drawn_scroll(self.search_dialog.scroll));
-        if let Some(part) = row.and_then(|i| self.search_dialog.row_part(i)) {
-            return Some(part);
         }
         Some(DialogPart::Body)
     }
@@ -1270,15 +1206,11 @@ impl App {
         let rect = self.search_dialog_rect();
         match part {
             DialogPart::Search => return self.submit_search_dialog(),
+            DialogPart::File(_)
+            | DialogPart::Row(_)
+            | DialogPart::CopyAll
+            | DialogPart::OpenInEditor => return,
             DialogPart::Dock => return self.dock_search_results(),
-            DialogPart::CopyAll => return self.copy_all_docked_results(),
-            DialogPart::OpenInEditor => {
-                if self.docked_has_results() {
-                    self.close_search_dialog();
-                    self.open_docked_results_in_editor();
-                }
-                return;
-            }
             DialogPart::Close => return self.close_search_dialog(),
             DialogPart::Stop => self.search_dialog.engine.stop(),
             DialogPart::Title => {
@@ -1296,16 +1228,6 @@ impl App {
             DialogPart::Option(i) => {
                 let buttons = [PanelButton::Case, PanelButton::Word, PanelButton::Regex];
                 self.toggle_search_dialog_option(buttons[i]);
-            }
-            DialogPart::File(first) => return self.toggle_result_group(first),
-            DialogPart::Row(i) => {
-                let double = self.click_count(x, y) == 2;
-                self.search_dialog.picked = true;
-                self.search_dialog_select(i);
-                if double {
-                    self.set_focus(Focus::SearchDialog);
-                    return self.search_dialog_accept();
-                }
             }
             DialogPart::Query => {
                 self.search_dialog.vim_normal = false;
@@ -1376,24 +1298,18 @@ impl App {
     /// 拖动边缘改变大小：`edge` 是拖动的边，`start` 是按下时的位置和对话框。
     pub(in crate::app) fn resize_search_dialog(
         &mut self,
-        (x, y): (f32, f32),
+        (x, _): (f32, f32),
         edge: (i8, i8),
         (from, rect): ((f32, f32), Rect),
     ) {
-        let (dx, dy) = (x - from.0, y - from.1);
-        let (mut left, mut top, mut right, mut bottom) =
-            (rect.x, rect.y, rect.right(), rect.bottom());
+        let dx = x - from.0;
+        let (mut left, mut right) = (rect.x, rect.right());
         match edge.0 {
-            -1 => left = (left + dx).min(right - MIN_SIZE.0),
-            1 => right = (right + dx).max(left + MIN_SIZE.0),
+            -1 => left = (left + dx).min(right - MIN_WIDTH),
+            1 => right = (right + dx).max(left + MIN_WIDTH),
             _ => {}
         }
-        match edge.1 {
-            -1 => top = (top + dy).min(bottom - MIN_SIZE.1),
-            1 => bottom = (bottom + dy).max(top + MIN_SIZE.1),
-            _ => {}
-        }
-        let resized = Rect::new(left, top, right - left, bottom - top);
+        let resized = Rect::new(left, rect.y, right - left, rect.h);
         self.search_dialog.frame = Some(clamp_dialog(resized, self.layout.window));
         self.request_redraw();
     }
@@ -1415,8 +1331,8 @@ impl App {
 
 /// 把对话框限制在窗口 `window` 之内，并保证不小于最小大小（窗口放得下时）。
 fn clamp_dialog(rect: Rect, window: Rect) -> Rect {
-    let w = rect.w.max(MIN_SIZE.0).min(window.w - 16.0).max(0.0);
-    let h = rect.h.max(MIN_SIZE.1).min(window.h - 16.0).max(0.0);
+    let w = rect.w.max(MIN_WIDTH).min(window.w - 16.0).max(0.0);
+    let h = rect.h.min(window.h - 16.0).max(0.0);
     let x = rect.x.clamp(
         window.x + 8.0,
         (window.right() - 8.0 - w).max(window.x + 8.0),

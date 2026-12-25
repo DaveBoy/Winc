@@ -13,23 +13,11 @@ struct DiskLines<'a> {
 }
 
 impl App {
-    /// 返回正在显示的结果列表的区域、滚动量和全部行的高度，供滚动条使用；对话框和辅助栏的
-    /// 「搜索」标签都没有显示时返回 `None`。
+    /// 只有停靠面板拥有结果列表和滚动条。
     pub(crate) fn search_results_extent(&self) -> Option<(Rect, f32, f32)> {
-        if !self.search_dialog.open && !self.docked_search_shown() {
-            return None;
-        }
-        let list = self.shown_list().list;
+        let list = self.docked_parts()?.list.list;
         let d = &self.search_dialog;
         Some((list, d.scroll, d.row_count() as f32 * PICKER_ROW))
-    }
-
-    /// 正在显示的结果列表：对话框打开时是对话框中的，否则是辅助栏中的。
-    pub(super) fn shown_list(&self) -> PickerParts {
-        match self.docked_parts() {
-            Some(dock) if !self.search_dialog.open => dock.list,
-            _ => self.search_dialog_body_parts().list,
-        }
     }
 
     /// 把结果放进面板的「搜索」标签并关闭对话框（`⌘↩`，Windows、Linux 上为 `Ctrl+↩`）。
