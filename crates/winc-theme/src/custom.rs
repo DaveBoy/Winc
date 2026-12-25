@@ -39,6 +39,8 @@ const COLOR_KEYS: [&str; 11] = [
 ];
 /// `colors.gutter` 的键：普通行、光标所在行的行号。
 const GUTTER_KEYS: [&str; 2] = ["normal", "current"];
+/// `colors.search` 的键：普通匹配、当前匹配、概览标尺。
+const SEARCH_KEYS: [&str; 3] = ["match", "current", "ruler"];
 /// `colors.git` 的键。
 const GIT_KEYS: [&str; 5] = ["modified", "added", "deleted", "conflict", "untracked"];
 /// `colors.diff` 的键：修改、新增、删除。
@@ -140,15 +142,20 @@ pub(super) fn parse_theme(id: &str, text: &str) -> Result<(UserTheme, Vec<String
     if let Some(tinted_rows) = tinted_rows {
         tokens.tinted_rows = tinted_rows;
     }
+    let mut search = [None; 3];
     if let Some(colors) = fields.get("colors") {
-        apply_colors(&mut tokens, colors, &mut problems);
+        apply_colors(&mut tokens, &mut search, colors, &mut problems);
     }
 
-    let palette = if dark == base.tokens.dark {
+    let mut palette = if dark == base.tokens.dark {
         base.build(tokens)
     } else {
         Palette::build(tokens)
     };
+    // 搜索色由调色板按外观推算，只覆盖用户明确指定的项。
+    palette.search_match = search[0].unwrap_or(palette.search_match);
+    palette.search_current = search[1].unwrap_or(palette.search_current);
+    palette.search_ruler = search[2].unwrap_or(palette.search_ruler);
     Ok((
         UserTheme {
             id: id.to_owned(),
@@ -162,7 +169,12 @@ pub(super) fn parse_theme(id: &str, text: &str) -> Result<(UserTheme, Vec<String
     ))
 }
 
-fn apply_colors(tokens: &mut Tokens, value: &Json, problems: &mut Vec<String>) {
+fn apply_colors(
+    tokens: &mut Tokens,
+    search: &mut [Option<Color>; 3],
+    value: &Json,
+    problems: &mut Vec<String>,
+) {
     let Some(fields) = value.as_object() else {
         problems.push(t!("config-not-object", name = "colors"));
         return;
@@ -170,6 +182,9 @@ fn apply_colors(tokens: &mut Tokens, value: &Json, problems: &mut Vec<String>) {
     for (key, value) in fields {
         let path = format!("colors.{key}");
         match key.as_str() {
+            "search" => apply_group(&SEARCH_KEYS, value, &path, problems, |i, c| {
+                search[i] = Some(c);
+            }),
             "gutter" => apply_group(&GUTTER_KEYS, value, &path, problems, |i, c| {
                 tokens.gutter[i] = c;
             }),
@@ -223,12 +238,17 @@ fn color_mut<'a>(tokens: &'a mut Tokens, key: &str) -> Option<&'a mut Color> {
 /// 返回新建主题文件的内容：写出 `tokens` 的全部颜色，用户改哪种就改哪一行。
 ///
 /// `base` 是推算后做调整的内置主题；颜色都已写出，`base` 只保留该主题对配色的调整。
-pub(super) fn theme_file(name: &str, base: &str, tokens: &Tokens) -> String {
+pub(super) fn theme_file(name: &str, base: &str, tokens: &Tokens, palette: &Palette) -> String {
     let mut tokens = *tokens;
+    let byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
     let hex = |color: Color| {
-        let byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
         let (r, g, b) = (byte(color.r), byte(color.g), byte(color.b));
-        format!("\"#{r:02X}{g:02X}{b:02X}\"")
+        let a = byte(color.a);
+        if a == 255 {
+            format!("\"#{r:02X}{g:02X}{b:02X}\"")
+        } else {
+            format!("\"#{r:02X}{g:02X}{b:02X}{a:02X}\"")
+        }
     };
     let group = |keys: &[&str], colors: &[Color]| {
         let lines: Vec<String> = (keys.iter().zip(colors))
@@ -250,6 +270,25 @@ pub(super) fn theme_file(name: &str, base: &str, tokens: &Tokens) -> String {
     for (key, keys, values) in groups {
         colors.push(format!("    \"{key}\": {}", group(keys, values)));
     }
+    // 内置透明度无法用 8 位精确表示时仅作示例，避免复制主题时改变原色。
+    let search = [
+        palette.search_match,
+        palette.search_current,
+        palette.search_ruler,
+    ];
+    let lines = SEARCH_KEYS
+        .iter()
+        .zip(search)
+        .map(|(key, color)| {
+            let prefix = if color.a == f32::from(byte(color.a)) / 255.0 {
+                ""
+            } else {
+                "// "
+            };
+            format!("      {prefix}\"{key}\": {},", hex(color))
+        })
+        .collect::<Vec<_>>();
+    colors.push(format!("    \"search\": {{\n{}\n    }}", lines.join("\n")));
     // `diff` 单独写出：`deleted` 未覆盖时以注释提示，保持新主题文件与原内置主题配色完全一致。
     let diff_modified = tokens.diff[0].unwrap_or(tokens.git[0]);
     let diff_added = tokens.diff[1].unwrap_or(tokens.git[1]);
@@ -355,6 +394,56 @@ mod tests {
             assert_eq!(theme.name, "名称 \"引号\"");
             assert_eq!(theme.palette, *entry.palette, "{}", entry.id);
         }
+    }
+
+    #[test]
+    fn search_overrides_preserve_alpha_when_copied() {
+        let text =
+            r##"{"colors":{"search":{"match":"#1234","current":"#fedcba80","ruler":"#abc"}}}"##;
+        let (theme, problems) = parse_theme("custom", text).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(
+            theme.palette.search_match,
+            parse_color("#11223344").unwrap()
+        );
+        assert_eq!(
+            theme.palette.search_current,
+            parse_color("#FEDCBA80").unwrap()
+        );
+        assert_eq!(theme.palette.search_ruler, Color::hex(0xAABBCC));
+        let copy = theme_file("copy", theme.base, &theme.tokens, &theme.palette);
+        let (copy, problems) = parse_theme("copy", &copy).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(copy.palette, theme.palette);
+    }
+
+    #[test]
+    fn search_overrides_leave_missing_and_invalid_colors_at_base_values() {
+        let text = r##"{"base":"winc-night","colors":{"search":{"match":"bad","current":"#abc","other":0}}}"##;
+        let (theme, problems) = parse_theme("partial", text).unwrap();
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        for path in ["colors.search.match", "colors.search.other"] {
+            assert!(problems.iter().any(|p| p.contains(path)));
+        }
+        let base = BuiltIn::by_id("winc-night").unwrap();
+        assert_eq!(theme.palette.search_match, base.palette.search_match);
+        assert_eq!(theme.palette.search_current, Color::hex(0xAABBCC));
+        assert_eq!(theme.palette.search_ruler, base.palette.search_ruler);
+    }
+
+    #[test]
+    fn legacy_themes_inherit_search_colors_and_reject_non_object_search() {
+        let themes = crate::Themes::built_in();
+        for entry in themes.list(false).iter().chain(themes.list(true)) {
+            let text = format!(r#"{{"base":"{}"}}"#, entry.id);
+            let (theme, problems) = parse_theme("legacy", &text).unwrap();
+            assert!(problems.is_empty(), "{}: {problems:?}", entry.id);
+            assert_eq!(theme.palette, *entry.palette, "{}", entry.id);
+        }
+        let (theme, problems) = parse_theme("invalid", r#"{"colors":{"search":[]}}"#).unwrap();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("colors.search"));
+        assert_eq!(theme.palette, WINC_DAY);
     }
 
     #[test]

@@ -30,7 +30,7 @@ pub struct Import {
 impl Import {
     /// 生成可独立保存的 Winc 主题文件内容。
     pub fn file(&self, name: &str) -> String {
-        custom::theme_file(name, self.base, &self.tokens)
+        custom::theme_file(name, self.base, &self.tokens, &self.palette)
     }
 }
 
