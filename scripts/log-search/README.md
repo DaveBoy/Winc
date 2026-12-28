@@ -1,5 +1,7 @@
 # Winc 日志搜索定制版 · Windows x64
 
+> 本分支相对主分支 `dev` 的差异、完整变更记录和上游合并说明见 [BRANCH-README.md](../../BRANCH-README.md)。
+
 基于 DaveBoy/Winc dev 28942f8baf639b18e94be06a9136bef8949308c9（0.3.1030），分支 feature/log-search-custom。非官方修改版，2026-12-25，GPL-3.0-or-later；保留 LICENSE 和 NOTICE，分发时请一并提供对应源码。
 
 ## 从 V2 升级
