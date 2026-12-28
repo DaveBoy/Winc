@@ -21,6 +21,10 @@ pub struct InteractiveOptions {
     pub highlights: bool,
     /// 是否支持代码操作。
     pub code_actions: bool,
+    /// 是否声明了全文自动修复（`codeActionKinds` 含 `source.fixAll` 或其子类别）。
+    pub fix_all: bool,
+    /// 是否声明了整理导入（`codeActionKinds` 含 `source.organizeImports` 或其子类别）。
+    pub organize_imports: bool,
     /// 是否可以延迟获取代码操作内容。
     pub resolve_action: bool,
     /// 是否允许执行服务器命令。
@@ -43,6 +47,21 @@ pub struct InteractiveOptions {
     pub workspace_symbols: bool,
     /// 是否可以延迟获取工作区符号的位置范围（`workspaceSymbol/resolve`）。
     pub resolve_workspace_symbol: bool,
+}
+
+impl InteractiveOptions {
+    /// 是否可以只查询类别 `kind` 的代码操作。
+    ///
+    /// 全文修复和整理导入须由服务器声明，其他类别只需支持代码操作。
+    pub fn offers_action(&self, kind: &str) -> bool {
+        if code_action_kind_within(kind, "source.fixAll") {
+            self.fix_all
+        } else if code_action_kind_within(kind, "source.organizeImports") {
+            self.organize_imports
+        } else {
+            self.code_actions
+        }
+    }
 }
 
 /// 一组联动编辑的范围：其中任一处的修改应同步到其余各处。
@@ -306,10 +325,26 @@ pub struct CodeAction {
     pub(crate) original: Option<String>,
 }
 
+/// 协议操作类别 `kind` 是否是 `base` 或其子类别（`base.xxx`）。
+pub fn code_action_kind_within(kind: &str, base: &str) -> bool {
+    kind.strip_prefix(base)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
 impl CodeAction {
     /// 是否仍需解析才能应用。
     pub fn needs_resolve(&self) -> bool {
         self.edit.is_none() && self.command.is_none() && self.original.is_some()
+    }
+
+    /// 是否为类别 `kind`（如 `source.fixAll`）或其子类别中可用、带编辑（或可延迟获取编辑）的操作。
+    pub fn edits_within(&self, kind: &str, can_resolve: bool) -> bool {
+        self.disabled.is_none()
+            && self
+                .kind
+                .as_deref()
+                .is_some_and(|k| code_action_kind_within(k, kind))
+            && (self.edit.is_some() || (can_resolve && self.needs_resolve()))
     }
 }
 
@@ -367,6 +402,12 @@ pub(super) fn options(caps: Value<'_>, provider: impl Fn(&str) -> bool) -> Inter
             .and_then(|field| list(field, Value::text))
             .unwrap_or_default()
     };
+    let action_kinds = caps
+        .field("codeActionProvider")
+        .map(|v| strings(v, "codeActionKinds"))
+        .unwrap_or_default();
+    let declares =
+        |base| (action_kinds.iter()).any(|kind: &String| code_action_kind_within(kind, base));
     InteractiveOptions {
         formatting: provider("documentFormattingProvider"),
         range_formatting: provider("documentRangeFormattingProvider"),
@@ -378,6 +419,8 @@ pub(super) fn options(caps: Value<'_>, provider: impl Fn(&str) -> bool) -> Inter
             .is_some_and(|v| flag(v, "prepareProvider")),
         highlights: provider("documentHighlightProvider"),
         code_actions: provider("codeActionProvider"),
+        fix_all: declares("source.fixAll"),
+        organize_imports: declares("source.organizeImports"),
         resolve_action: caps
             .field("codeActionProvider")
             .is_some_and(|v| flag(v, "resolveProvider")),
@@ -437,7 +480,7 @@ pub(crate) fn text_edits(value: Value<'_>) -> Option<Vec<TextEdit>> {
 }
 
 /// 解码统一或逐文档的工作区修改。
-pub(crate) fn workspace_edit(value: Value<'_>) -> Option<WorkspaceEdit> {
+pub(crate) fn workspace_edit(value: Value<'_>, windows: bool) -> Option<WorkspaceEdit> {
     if !value.0.starts_with('{') {
         return None;
     }
@@ -450,7 +493,7 @@ pub(crate) fn workspace_edit(value: Value<'_>) -> Option<WorkspaceEdit> {
                 continue;
             };
             documents.push(DocumentEdit {
-                uri: doc.field("uri")?.text()?,
+                uri: crate::server::canonical_uri(&doc.field("uri")?.text()?, windows),
                 // 部分服务器（如 gopls）在未跟踪版本或未打开文件上发送 `version: 0`（Go 零值），
                 // 而客户端打开文档从 1 开始计数，0 按无版本处理。
                 version: doc
@@ -463,7 +506,7 @@ pub(crate) fn workspace_edit(value: Value<'_>) -> Option<WorkspaceEdit> {
     } else if let Some(changes) = value.field("changes").filter(|v| !v.is_null()) {
         for (uri, edits) in changes.object()? {
             documents.push(DocumentEdit {
-                uri: uri.text()?,
+                uri: crate::server::canonical_uri(&uri.text()?, windows),
                 version: None,
                 edits: text_edits(edits)?,
             });
@@ -487,10 +530,10 @@ pub(super) fn command(value: Value<'_>) -> Option<ServerCommand> {
 }
 
 /// 解码包含修改的操作或独立命令。
-pub(crate) fn code_action(value: Value<'_>) -> Option<CodeAction> {
+pub(crate) fn code_action(value: Value<'_>, windows: bool) -> Option<CodeAction> {
     let edit = match value.field("edit") {
-        Some(edit) => Some(workspace_edit(edit)?),
-        None => None,
+        Some(edit) if !edit.is_null() => Some(workspace_edit(edit, windows)?),
+        _ => None,
     };
     let command = value.field("command").and_then(|v| {
         if v.0.starts_with('{') {
@@ -515,11 +558,11 @@ pub(crate) fn code_action(value: Value<'_>) -> Option<CodeAction> {
 }
 
 /// 解码操作数组。空值表示当前没有可用的操作。
-pub(crate) fn code_actions(value: Value<'_>) -> Option<Vec<CodeAction>> {
+pub(crate) fn code_actions(value: Value<'_>, windows: bool) -> Option<Vec<CodeAction>> {
     if value.is_null() {
         Some(Vec::new())
     } else {
-        list(value, code_action)
+        list(value, |v| code_action(v, windows))
     }
 }
 
@@ -636,6 +679,8 @@ pub(crate) fn symbols(value: Value<'_>) -> Option<Vec<DocumentSymbol>> {
 
 /// 把扁平的符号排成层级，范围落在其他符号范围之内的记为其中最内层者的下级。
 fn nest(mut items: Vec<DocumentSymbol>) -> Vec<DocumentSymbol> {
+    // 层级会被递归处理，层数不设上限时可能耗尽调用栈。
+    const MAX_DEPTH: usize = 64;
     items.sort_by_key(|item| (item.range.start, std::cmp::Reverse(item.range.end)));
     let mut roots = Vec::new();
     let mut open: Vec<DocumentSymbol> = Vec::new();
@@ -649,7 +694,9 @@ fn nest(mut items: Vec<DocumentSymbol>) -> Vec<DocumentSymbol> {
     };
     for item in items {
         while open.last().is_some_and(|parent| {
-            item.range.start >= parent.range.end || item.range.end > parent.range.end
+            item.range.start >= parent.range.end
+                || item.range.end > parent.range.end
+                || open.len() >= MAX_DEPTH
         }) {
             close(&mut open, &mut roots);
         }
@@ -754,6 +801,10 @@ pub enum InteractiveRequest {
         range: Range,
         /// 适用于查询范围的诊断。
         diagnostics: Vec<Diagnostic>,
+        /// 限定返回的操作类别（如 `"source.fixAll"`）；`None` 表示不限定。
+        only: Option<&'static str>,
+        /// 是否由编辑器自动触发（对应协议 `triggerKind`：假为 1 显式调用，真为 2 自动触发）。
+        automatic: bool,
     },
     /// 取得代码操作所需的修改或命令。
     ResolveAction(Box<CodeAction>),
@@ -937,6 +988,9 @@ impl InteractiveRequest {
             Self::Highlights(_) => caps.highlights,
             Self::LinkedEditing(_) => caps.linked_editing,
             Self::Rename { .. } => caps.rename,
+            Self::Actions {
+                only: Some(kind), ..
+            } => caps.offers_action(kind),
             Self::Actions { .. } => caps.code_actions,
             Self::ResolveAction(action) => caps.resolve_action && action.original.is_some(),
             Self::Execute(_) => caps.execute_command,
@@ -964,6 +1018,7 @@ impl InteractiveRequest {
 pub(crate) fn interactive_response(
     value: Value<'_>,
     kind: InteractiveKind,
+    windows: bool,
 ) -> Option<InteractiveResponse> {
     use InteractiveKind as K;
     use InteractiveResponse as R;
@@ -976,9 +1031,9 @@ pub(crate) fn interactive_response(
         K::Highlights => R::Highlights(highlights(value)?),
         K::LinkedEditing => R::LinkedEditing(linked_ranges(value)?),
         K::Rename if value.is_null() => R::Rename(None),
-        K::Rename => R::Rename(Some(workspace_edit(value)?)),
-        K::Actions => R::Actions(code_actions(value)?),
-        K::ResolvedAction => R::ResolvedAction(Box::new(code_action(value)?)),
+        K::Rename => R::Rename(Some(workspace_edit(value, windows)?)),
+        K::Actions => R::Actions(code_actions(value, windows)?),
+        K::ResolvedAction => R::ResolvedAction(Box::new(code_action(value, windows)?)),
         K::Executed => R::Executed,
         K::Signature => R::Signature(signature(value)),
         K::SemanticFull => R::SemanticFull(semantic(value)?),
@@ -995,7 +1050,7 @@ pub(crate) fn interactive_response(
             value
                 .text()
                 .filter(|uri| !uri.is_empty())
-                .map(|uri| crate::server::canonical_uri(&uri)),
+                .map(|uri| crate::server::canonical_uri(&uri, windows)),
         ),
         K::WorkspaceSymbols => R::WorkspaceSymbols(workspace_symbols(value)?),
         K::ResolvedWorkspaceSymbol => {

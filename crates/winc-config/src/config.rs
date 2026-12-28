@@ -32,7 +32,7 @@ pub use display::{
     BackgroundFit, BracketGuides, CursorStyle, RenderWhitespace, SmoothCaret, SplitPosition,
     TextWidth,
 };
-pub use fields::set_settings_sections;
+pub use fields::add_settings_sections;
 pub use plugins::plugins_dir;
 pub use remote_host::{ForwardPort, RemoteHost};
 pub use transfer::{Imported, export_config, import_config};
@@ -76,6 +76,8 @@ pub struct Config {
     /// 发送 `.http` 请求后是否把响应显示在请求文件旁边的窗格里（没有分屏时向右拆分），默认为否，
     /// 响应在当前窗格的标签中显示。
     pub http_split_response: Option<bool>,
+    /// 单击定义、实现、用法等位置浮窗中的一项时是否在旁边的窗格打开，默认为是。
+    pub open_places_beside: Option<bool>,
     /// 前台窗格最多同时打开的标签数；超出时关闭最久没有使用的、没有未保存修改且未固定的标签。
     /// 0 或未设置为不限制。可用范围见 [`Config::MAX_TABS_RANGE`]。
     pub max_tabs: Option<usize>,
@@ -182,6 +184,8 @@ pub struct Config {
     pub mark_unsaved_changes: Option<bool>,
     /// 鼠标滚轮每滚一格平滑地滑到位，而不是立即跳到，默认为是。
     pub smooth_scrolling: Option<bool>,
+    /// 鼠标滚轮每格滚动距离的倍数，默认为 1。
+    pub mouse_wheel_scroll_sensitivity: Option<f32>,
     /// 光标移动时滑到新位置的方式，默认为不播放动画。
     pub smooth_caret_movement: Option<SmoothCaret>,
     /// 编辑区和差异视图中光标的形状，默认为竖线；开启 Vim 模式时只用于插入模式。
@@ -228,6 +232,9 @@ pub struct Config {
     pub highlight_active_bracket_pair: Option<bool>,
     /// 差异单栏显示：新旧内容上下排列，默认为否（左右并排）。
     pub diff_inline: Option<bool>,
+    /// 并排的差异在每处改动较短的一侧留空，使未更改的行左右始终在同一排，默认为否（只在视口中线
+    /// 附近对齐）；单栏显示时不起作用。
+    pub diff_align_unchanged: Option<bool>,
     /// 差异中较长的未更改内容折叠为一行，默认为是，关闭后差异打开时就是全部展开的。
     pub diff_collapse_unchanged: Option<bool>,
     /// 差异按缩进启发式切分纯新增/纯删除，默认为是（与 `git diff --indent-heuristic` 一致）。
@@ -241,6 +248,8 @@ pub struct Config {
     pub full_tab_names: Option<bool>,
     /// 在标签栏最左侧显示后退和前进按钮，默认为是。
     pub tab_bar_navigation: Option<bool>,
+    /// 在编辑器标签页上显示关闭按钮，默认为是。
+    pub tab_action_close_visibility: Option<bool>,
     /// 双击编辑器的标签时关闭该标签，不再用于保留预览标签，默认为否。
     pub close_tab_on_double_click: Option<bool>,
     /// 单击当前标签时开始重命名其文件，默认为是，关闭后仍可在标签菜单中选择「重命名…」。
@@ -313,6 +322,12 @@ pub struct Config {
     ///
     /// 关闭后仍可从菜单「检查更新…」手动检查。
     pub update_auto_check: Option<bool>,
+    /// 是否发送轻量匿名统计（每天最多一次，只含随机标识、版本、系统环境与启动耗时区间，不含个人
+    /// 数据、路径或文档内容），默认为是。
+    ///
+    /// 关闭后停止后续上报并保留本地随机标识，重新开启时继续复用，不会重复计入新安装；设置环境
+    /// 变量 `DO_NOT_TRACK=1` 或 `WINC_TELEMETRY=0` 同样禁用。
+    pub telemetry_enabled: Option<bool>,
     /// 在文件树里拖动文件或目录时是否先确认，默认为是。
     ///
     /// 提示框上勾选「不再询问」后写成 `false`，可在设置中重新打开。
@@ -577,15 +592,18 @@ pub struct Config {
     pub format_commands: BTreeMap<String, String>,
     /// 保存时先修复（在格式化之前），默认为否。
     pub fix_on_save: Option<bool>,
+    /// 保存时由语言服务器整理导入（在修复之后、格式化之前），默认为否。
+    pub organize_imports_on_save: Option<bool>,
     /// 各语言的修复命令，键是语言的 id。
     ///
     /// 没写的语言自动选择工具，值为 [`NO_TOOL`] 的语言不修复。
     pub fix_commands: BTreeMap<String, String>,
-    /// 是否启用语言服务器模块（为打开的文件提供语言服务器），默认为否。
+    /// 是否启用语言服务器。没有写明时，有插件或设置提供服务器即启用。
     pub lsp_enabled: Option<bool>,
     /// 是否启用插件模块，默认为否。
     pub plugins_enabled: Option<bool>,
-    /// 是否启用调试模块，默认为否。调试在终端中运行程序，须同时启用终端模块。
+    /// 是否启用调试。没有写明时，有插件或设置提供调试适配器即启用。调试在终端中运行程序，须同时启用
+    /// 终端模块。
     pub debug_enabled: Option<bool>,
     /// 各调试适配器在本机的命令，键是调试配置中 `type` 的值。
     pub debug_adapters: BTreeMap<String, String>,
@@ -781,17 +799,21 @@ pub enum TreeSortOrder {
     Name,
     /// 目录在前，同类按修改时间倒序（最近修改的在前），时间相同时按名称自然排序。
     Modified,
+    /// 目录在前（按名称自然排序），随后文件按扩展名自然排序（不区分大小写，无扩展名的空扩展名
+    /// 组在前），同组按名称自然排序。
+    Type,
 }
 
 impl TreeSortOrder {
     /// 全部取值，按设置菜单中的顺序排列。
-    pub const ALL: [Self; 2] = [Self::Name, Self::Modified];
+    pub const ALL: [Self; 3] = [Self::Name, Self::Modified, Self::Type];
 }
 
 /// 复制路径时用的分隔符。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PathSeparator {
-    /// 保持路径原有的分隔符：本机路径用系统的写法，远端和 WSL 路径用 `/`。
+    /// 保持路径原有的分隔符：本机的路径和 Windows 主机上的绝对路径用系统的写法，其他远端和 WSL
+    /// 路径用 `/`。
     #[default]
     Auto,
     /// 全部写成 `/`。
@@ -1003,6 +1025,8 @@ impl Config {
     /// 留出约 0.2 个字号的间隙。上限 2 即双倍行距，取自调参：一屏的行数已降到默认的约 77%。
     /// 超出范围的值在读入时忽略并报告。
     pub const LINE_HEIGHT_RANGE: std::ops::RangeInclusive<f32> = 1.2..=2.0;
+    /// 鼠标滚轮每格滚动距离倍数的合法范围。
+    pub const WHEEL_SPEED_RANGE: std::ops::RangeInclusive<f32> = 0.25..=5.0;
     /// 界面字号的合法范围（点）。
     ///
     /// 超出范围的值在读入时忽略并报告；上下限取自调参。
@@ -1249,9 +1273,18 @@ impl Config {
             let old = old.and_then(Json::as_object);
             // 没有修改、新位置上也没有的项按从旧位置读入的值写出。
             let moved = |field: &Field| {
-                let root = root.filter(|_| !changed(field))?;
-                moved_from(root, name, field.key)?;
-                (field.write)(self)
+                let old = moved_from(root?, name, field.key)?;
+                if changed(field) {
+                    return None;
+                }
+                let mut disk = Config::default();
+                (field.read)(
+                    &mut disk,
+                    old,
+                    field.key,
+                    &mut problem::Pending::default().root(),
+                );
+                Some((field.write)(&disk).unwrap_or_else(|| old.clone()))
             };
             let mut items: Vec<(&str, Json)> = fields
                 .iter()
@@ -1362,6 +1395,7 @@ impl Config {
         self.ai_api_key.is_some()
             || !self.ai_headers.is_empty()
             || self.network_proxy.is_some()
+            || !self.remote_env.is_empty()
             || command_env(&self.lsp_commands)
             || self.lsp_servers.values().any(|server| {
                 !server.env.is_empty()

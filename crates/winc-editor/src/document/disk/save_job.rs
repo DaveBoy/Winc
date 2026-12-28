@@ -125,26 +125,55 @@ impl SaveJob {
     pub fn run(self) -> Saved {
         let found =
             winc_backend::is_remote(&self.target).then(|| winc_backend::fs::metadata(&self.target));
-        let deleted = self.keep_deleted
-            && self.known.0.is_some()
-            && matches!(&found, Some(Err(e)) if winc_backend::fs::is_absent(e));
-        let changed = (found.and_then(Result::ok))
+        let expected = match &found {
+            Some(Ok(metadata)) => Some(Some(*metadata)),
+            Some(Err(e)) if winc_backend::fs::is_absent(e) => Some(None),
+            _ => None,
+        };
+        let deleted = self.keep_deleted && self.known.0.is_some() && expected == Some(None);
+        let changed = expected
+            .flatten()
             .map(|metadata| (metadata.modified, metadata.len))
             .filter(|found| *found != self.known);
-        let result = match &self.text {
-            _ if deleted => Err(io::ErrorKind::NotFound.into()),
-            _ if changed.is_some() => Err(io::Error::other(t!("editor-original-changed"))),
+        let result = if deleted {
+            Err(io::ErrorKind::NotFound.into())
+        } else if changed.is_some() {
+            Err(io::Error::other(t!("editor-original-changed")))
+        } else {
+            // 传输内容期间文件又被修改时，远端以 `AlreadyExists` 拒绝写入。
+            self.write(expected.as_ref()).map_err(|e| match e.kind() {
+                io::ErrorKind::AlreadyExists if expected.is_some() => {
+                    io::Error::other(t!("editor-original-changed"))
+                }
+                _ => e,
+            })
+        };
+        Saved {
+            path: self.path,
+            version: self.version,
+            revision: self.revision,
+            result,
+            changed,
+            deleted,
+        }
+    }
+
+    /// 写出内容，`expected` 是要求的磁盘版本（见 [`SaveOptions::expected`]）。
+    fn write(&self, expected: Option<&Option<Metadata>>) -> io::Result<Written> {
+        match &self.text {
             // 片段引用原文件的字节范围，不用原地写入（会先截断原文件）。
             Snapshot::Large {
                 text,
                 encoding,
                 utf16_bom,
-            } => write_atomic(
+            } => write_checked(
                 &self.target,
                 *encoding == Encoding::Utf8Bom,
                 false,
                 self.private,
-                |out| text.write_as(out, *encoding, *utf16_bom),
+                expected,
+                None,
+                &mut |out| text.write_as(out, *encoding, *utf16_bom),
             )
             .map(|(written, remote)| Written {
                 remote,
@@ -162,23 +191,20 @@ impl SaveJob {
                     .and_then(|(text, found)| (found == *encoding).then_some(text)),
                 metadata: written,
             }),
-            Snapshot::Rope { rope, format } => {
-                write_rope(&self.target, rope, format, self.private, None, None, |_| {}).map(
-                    |(written, remote)| Written {
-                        remote,
-                        fresh: None,
-                        metadata: written,
-                    },
-                )
-            }
-        };
-        Saved {
-            path: self.path,
-            version: self.version,
-            revision: self.revision,
-            result,
-            changed,
-            deleted,
+            Snapshot::Rope { rope, format } => write_rope(
+                &self.target,
+                rope,
+                format,
+                self.private,
+                expected,
+                None,
+                |_| {},
+            )
+            .map(|(written, remote)| Written {
+                remote,
+                fresh: None,
+                metadata: written,
+            }),
         }
     }
 }
@@ -303,8 +329,8 @@ impl Document {
 /// 把 `write` 写出的内容原子地保存到 `path`，返回写入后的文件信息，见 [`winc_backend::fs::save`]。
 ///
 /// `bom` 为 `true` 时先写入 UTF-8 BOM；`in_memory` 为 `true` 时写出的内容全部在内存中，改名替换
-/// 不可行或会改变文件属性的情况改为原地写入。WSL 发行版中的文件经 Windows 改名替换会丢失 Linux
-/// 权限和属主，内存中的内容因此原地写入。
+/// 不可行或会改变文件属性的情况改为覆盖原文件的内容。WSL 发行版中的文件经 Windows 改名替换会
+/// 丢失 Linux 权限和属主，内存中的内容因此原地写入。
 ///
 /// # Errors
 ///
@@ -314,9 +340,9 @@ pub(in crate::document) fn write_atomic(
     bom: bool,
     in_memory: bool,
     private: bool,
-    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    mut write: impl FnMut(&mut dyn Write) -> io::Result<()>,
 ) -> io::Result<(Metadata, Option<PathBuf>)> {
-    write_checked(path, bom, in_memory, private, None, None, write)
+    write_checked(path, bom, in_memory, private, None, None, &mut write)
 }
 
 fn write_checked(
@@ -326,7 +352,7 @@ fn write_checked(
     private: bool,
     expected: Option<&Option<Metadata>>,
     bounded: Option<(&Path, bool)>,
-    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    write: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
 ) -> io::Result<(Metadata, Option<PathBuf>)> {
     let in_distro = crate::wsl::locate_here(path).is_some();
     with_save_options(bom, in_memory, private, in_distro, expected, |options| {
@@ -387,7 +413,7 @@ pub(super) fn write_rope(
             private,
             expected,
             bounded,
-            |out| {
+            &mut |out| {
                 observe(encoding.bom());
                 for chunk in rope.chunks() {
                     out.write_all(chunk.as_bytes())?;
@@ -399,11 +425,12 @@ pub(super) fn write_rope(
     }
     let encoded = format.encode(&rope.to_string())?;
     let bytes = format.payload(&encoded);
-    write_checked(target, false, true, private, expected, bounded, |out| {
+    let mut write = |out: &mut dyn Write| {
         out.write_all(bytes)?;
         observe(bytes);
         Ok(())
-    })
+    };
+    write_checked(target, false, true, private, expected, bounded, &mut write)
 }
 
 impl SaveFormat {

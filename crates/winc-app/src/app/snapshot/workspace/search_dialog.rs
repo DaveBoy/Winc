@@ -1,5 +1,7 @@
 //! 按设置打开、放进底部面板、文件掩码和范围、预览的缓存、结果列表的滚动条。
 
+use winc_keymap::Action;
+
 use super::*;
 
 #[test]
@@ -412,6 +414,18 @@ fn old_results_fold_and_close_independently_of_input_history() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// 焦点在对话框中时，「在文件中全部替换」不作用于侧栏中另一次搜索的结果。
+#[test]
+fn replace_all_in_files_ignores_the_search_dialog() {
+    let mut app = blank_app(false);
+    app.set_focus(Focus::GlobalReplace);
+    assert!(app.action_available(Action::ReplaceAllInFiles));
+    for focus in [Focus::SearchDialog, Focus::SearchMask, Focus::SearchExclude] {
+        app.set_focus(focus);
+        assert!(!app.run_action(Action::ReplaceAllInFiles));
+    }
+}
+
 /// 当前文件查找（含无工作区的未命名文档）可直接停靠到底部「搜索」面板，并支持复制全部匹配行
 /// 与在编辑器中打开结果。
 #[test]
@@ -726,6 +740,46 @@ fn split_pane_search_dialog_draw_does_not_reborrow_font_system() {
     app.search_dialog.engine.wait();
     app.poll_search_dialog(Instant::now());
     paint(&mut app);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn clicking_outside_floating_search_dialog_closes_it_but_keeps_docked_panel() {
+    let dir = search_folder("search-dialog-outside-click");
+    let a = dir.join("a.txt");
+    std::fs::write(&a, "needle alpha\n").unwrap();
+
+    let mut app = app_with(&dir, false);
+    app.open_path(&a);
+    paint(&mut app);
+
+    app.open_search_dialog();
+    paint(&mut app);
+    assert!(app.search_dialog.open);
+
+    // 点击浮窗内部保持打开。
+    let card = app.search_dialog_parts().card;
+    app.pointer.mouse = (card.x + 24.0, card.y + 44.0);
+    app.on_mouse_down(MouseButton::Left);
+    assert!(app.search_dialog.open);
+
+    // 点击浮窗外部区域关闭浮窗并将焦点交还编辑区。
+    let outside = (card.x - 20.0, app.layout.editor.y + 20.0);
+    assert!(!card.contains(outside.0, outside.1));
+    app.pointer.mouse = outside;
+    app.on_mouse_down(MouseButton::Left);
+    assert!(!app.search_dialog.open);
+    assert_eq!(app.focus, Focus::Editor);
+
+    // 停靠在底部面板后点击外部不会关闭停靠的搜索面板。
+    app.open_search_dialog();
+    app.dock_search_results();
+    paint(&mut app);
+    assert!(app.docked_search_shown());
+    app.pointer.mouse = (app.layout.editor.x + 20.0, app.layout.editor.y + 20.0);
+    app.on_mouse_down(MouseButton::Left);
+    assert!(app.docked_search_shown());
 
     std::fs::remove_dir_all(dir).unwrap();
 }

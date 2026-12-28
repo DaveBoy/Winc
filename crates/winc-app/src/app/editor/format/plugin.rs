@@ -85,6 +85,7 @@ impl App {
         self.format.running.push(Running {
             id,
             task: Task::Format,
+            organize: false,
             source: RunningSource::Rope(sent),
             save,
             partial: selection,
@@ -100,6 +101,7 @@ impl App {
                 range,
                 check: FormatCheck::default(),
             }),
+            lsp: None,
         });
         self.send_plugin_call(id);
         Ok(())

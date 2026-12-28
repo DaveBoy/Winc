@@ -1,6 +1,7 @@
 //! 格式化和修复文档（`⇧⌥F`、右键菜单、保存时）：在后台运行外部工具，结果返回时作为一次修改应用。
 
 mod large;
+mod lsp;
 mod plugin;
 
 use std::collections::BTreeMap;
@@ -11,12 +12,13 @@ use winc_core::{Change, LineEnding};
 use winc_editor::LargeText;
 use winc_editor::format::{
     Cancel, FormatError, FormatRange, Formatted, Formatter, Job, LargeJob, Plan, Program, Survey,
-    Task,
+    Task, has_signs,
 };
 use winc_i18n::t;
 
 use super::*;
 
+use crate::app::lsp::features::LspTaskStep;
 use crate::app::plugins::Bins;
 use crate::app::plugins::requires::{Need, Needs, tool_missing};
 use crate::app::scroll::set_scroll_line;
@@ -43,6 +45,29 @@ enum FormatOutput {
 
 /// 后台线程送回的结果：文档及其格式化结果。
 type Outcome = (DocumentId, Result<FormatOutput, FormatError>);
+
+/// 把基于原快照、从后向前排列的修改换算为 [`Formatted`]：整篇替换按行拆开以保留未改动行的
+/// 折叠、书签和断点，并统计实际修改的行数。
+pub(in crate::app) fn formatted_from_changes(changes: Vec<Change>, tool: String) -> Formatted {
+    let changes = match &changes[..] {
+        [whole] => {
+            let mut split = winc_core::diff::line_changes(&whole.removed, &whole.inserted);
+            for change in &mut split {
+                change.start += whole.start;
+            }
+            split
+        }
+        _ => changes,
+    };
+    let lines = (changes.iter())
+        .map(|c| c.removed.lines().count().max(c.inserted.lines().count()))
+        .sum();
+    Formatted {
+        changes,
+        lines,
+        tool,
+    }
+}
 
 /// 返回设置 `config` 中 `task`（格式化或修复）的各语言命令，键为语言 ID。
 pub(in crate::app) fn task_commands(config: &Config, task: Task) -> &BTreeMap<String, String> {
@@ -105,6 +130,8 @@ pub struct FormatState {
     sender: Sender<Outcome>,
     /// 后台线程送回结果的通道的接收端。
     receiver: Receiver<Outcome>,
+    /// 分配给语言服务器格式化/修复请求的递增序号。
+    next_lsp_token: u64,
 }
 
 /// 送去格式化时的文档快照，用于校验结果返回时文档是否已被修改。
@@ -125,6 +152,8 @@ struct Running {
     id: DocumentId,
     /// 任务种类：格式化或修复。
     task: Task,
+    /// 是否为保存时的整理导入：与修复同样应用代码操作，此时 `task` 为 [`Task::Fix`]。
+    organize: bool,
     /// 送去格式化时的内容快照。
     ///
     /// 结果返回时文档内容已变化则不应用结果。
@@ -141,6 +170,8 @@ struct Running {
     cancel: Cancel,
     /// 由代码插件格式化时，等待应答的请求。
     call: Option<plugin::PluginCall>,
+    /// 由语言服务器格式化或全文修复时，等待应答的请求。
+    lsp: Option<lsp::LspCall>,
 }
 
 impl FormatState {
@@ -156,6 +187,7 @@ impl FormatState {
             notes: Vec::new(),
             sender,
             receiver,
+            next_lsp_token: 0,
         }
     }
 }
@@ -242,6 +274,10 @@ struct Launch {
     plugin: Option<(&'static str, String, Bins)>,
     /// 插件需要而找不到的程序，这时不选择工具，也不运行。
     missing: Option<Need>,
+    /// 项目中没有使用其他工具的迹象时，是否交给语言服务器（见 [`App::launch_lsp`]）。
+    server: bool,
+    /// 项目中检测到的预设工具程序名（在 [`fit`] 之前记录，避免区段限制失败后误退回语言服务器）。
+    sign: Option<String>,
 }
 
 /// 后台为一次格式化选好的工具，或选不出的原因。
@@ -330,9 +366,6 @@ impl App {
 
     /// 格式化当前文档；`selection` 为 `true` 时只处理选中部分。
     fn format_current(&mut self, selection: bool) {
-        if self.lsp_format(selection) {
-            return;
-        }
         let Some(doc) = self.editor.active() else {
             return;
         };
@@ -405,10 +438,11 @@ impl App {
         host_command(&self.config, task, language, host).cloned()
     }
 
-    /// 是否需要在保存（`⌘S`）前先修复或格式化文档 `id`。
+    /// 是否需要在保存（`⌘S`）前先修复、整理导入或格式化文档 `id`。
     pub(in crate::app) fn prepares_on_save(&mut self, id: DocumentId) -> bool {
         let project = self.project_format();
         self.on_save_with(project.as_ref(), Task::Fix, id)
+            || self.organizes_on_save(project.as_ref(), id)
             || self.on_save_with(project.as_ref(), Task::Format, id)
     }
 
@@ -440,9 +474,14 @@ impl App {
             Task::Fix => None,
         };
         let on = (project.and_then(switch).or(switch(&self.config))).or(fallback);
+        on == Some(true) && !self.excluded_on_save(project, language)
+    }
+
+    /// 用户设置或项目设置 `project` 是否把语言 `language` 排除在保存时的处理之外。
+    fn excluded_on_save(&self, project: Option<&Config>, language: &str) -> bool {
         let excluded =
             |config: &Config| config.format_on_save_exclude.iter().any(|l| l == language);
-        on == Some(true) && !excluded(&self.config) && !project.is_some_and(excluded)
+        excluded(&self.config) || project.is_some_and(excluded)
     }
 
     /// 保存时的 `task` 由项目设置 `project` 开启、而用户未开启时，返回记录用户选择所用的键；
@@ -507,9 +546,9 @@ impl App {
         self.local_project(&root)
     }
 
-    /// 执行保存时的修复和格式化，之后保存。
+    /// 执行保存时的修复、整理导入和格式化，之后保存。
     ///
-    /// 先修复（修复后可能需要重新排版），再格式化；全部完成或无法执行后再保存。
+    /// 先修复，再整理导入（前两步之后可能需要重新排版），最后格式化。全部完成或无法执行后再保存。
     pub(in crate::app) fn format_then_save(&mut self, id: DocumentId) {
         if self.on_save(Task::Fix, id) {
             if let Err(e) = self.start(Task::Fix, id, true, None) {
@@ -522,12 +561,21 @@ impl App {
 
     /// 处理保存前某一步的结束（完成或未能执行），`note` 为保存后要显示的提示。
     ///
-    /// 修复后继续格式化，最后执行保存。
+    /// 修复后继续整理导入和格式化，最后执行保存。
     fn save_step_done(&mut self, task: Task, id: DocumentId, note: Option<String>) {
         if let Some(note) = note {
             self.format.notes.push((id, note));
         }
-        if task == Task::Fix && self.on_save(Task::Format, id) {
+        match task {
+            Task::Fix if self.organize_imports(id) => {}
+            Task::Fix => self.format_or_save(id),
+            Task::Format => self.save_with_notes(id),
+        }
+    }
+
+    /// 修复和整理导入都已结束：需要格式化时开始格式化，否则保存。
+    fn format_or_save(&mut self, id: DocumentId) {
+        if self.on_save(Task::Format, id) {
             match self.start(Task::Format, id, true, None) {
                 Ok(()) => return,
                 Err(e) => {
@@ -538,6 +586,19 @@ impl App {
             }
         }
         self.save_with_notes(id);
+    }
+
+    /// 文档 `id` 已有任务在进行时返回 `true`，`save` 为 `true` 时该任务完成后继续保存。
+    fn join_task(&mut self, id: DocumentId, save: bool) -> bool {
+        if let Some(running) = self.format.running.iter_mut().find(|r| r.id == id) {
+            running.save |= save;
+            return true;
+        }
+        if let Some(planning) = self.format.planning.iter_mut().find(|p| p.0 == id) {
+            planning.1 |= save;
+            return true;
+        }
+        false
     }
 
     /// 开始格式化（或修复）文档 `id`。
@@ -556,12 +617,7 @@ impl App {
         save: bool,
         range: Option<FormatRange>,
     ) -> Result<(), FormatError> {
-        if let Some(running) = self.format.running.iter_mut().find(|r| r.id == id) {
-            running.save |= save;
-            return Ok(());
-        }
-        if let Some(planning) = self.format.planning.iter_mut().find(|p| p.0 == id) {
-            planning.1 |= save;
+        if self.join_task(id, save) {
             return Ok(());
         }
 
@@ -589,9 +645,9 @@ impl App {
             return Err(FormatError::Cancelled);
         };
         let language = doc.highlighter.language();
-        let builtin_json = language.id == "json" && is_strict_json_path(doc.path.as_deref());
-        if task == Task::Format && range.is_none() && doc.is_large() {
-            if builtin_json {
+        let is_large = doc.is_large();
+        if task == Task::Format && range.is_none() && is_large {
+            if language.id == "json" && is_strict_json_path(doc.path.as_deref()) {
                 return self.start_large_json(id, save, false);
             }
             // 保存时自动格式化跳过大文件外部工具，避免外部进程在几十 MB 文件上拖慢 `⌘S` 保存。
@@ -601,7 +657,32 @@ impl App {
                 ));
             }
         }
-        let source = if task == Task::Format && range.is_none() && doc.is_large() {
+        let line_ending = doc.line_ending;
+        let doc_path = doc.path.clone();
+        let root = self.editor.root().map(Path::to_path_buf);
+        let place = doc_path.as_deref().or(root.as_deref());
+        let (configured, project, plugin) =
+            self.format_command_at(task, language.id, project.as_ref(), place);
+        if configured.is_none()
+            && let Some(plugin) = self.plugin_formatter(task, language.id)
+        {
+            return self.start_plugin_format(plugin.to_owned(), id, save, range.is_some());
+        }
+        // 读磁盘文件的命令在远端没有临时副本可用，读到的不是未保存的内容。
+        if doc_path.as_deref().is_some_and(winc_backend::is_remote)
+            && doc.is_dirty()
+            && configured.is_some_and(|command| Plan::reads_file_from_disk(command))
+        {
+            return Err(FormatError::Failed(t!("format-tool-reads-disk").to_owned()));
+        }
+        let bins = plugin.and_then(|_| self.plugin_bins_at(task, language.id, place));
+        let needs = plugin.and_then(|_| self.plugin_tool_needs_at(task, language.id, place));
+        let plugin = plugin.map(|command| (language.id, command.clone(), bins));
+        let configured = configured.cloned();
+        let project = project.cloned();
+        let mut server = false;
+        let source = if task == Task::Format && range.is_none() && is_large {
+            let doc = self.editor.document(id).ok_or(FormatError::Cancelled)?;
             let large = doc
                 .large_format_source()
                 .map_err(FormatError::Unavailable)?;
@@ -610,28 +691,19 @@ impl App {
                 revision: doc.revision,
             }
         } else {
-            LaunchSource::Rope(doc.format_source().map_err(FormatError::Unavailable)?)
+            let doc = self.editor.document(id).ok_or(FormatError::Cancelled)?;
+            let sent = doc.format_source().map_err(FormatError::Unavailable)?;
+            if configured.is_none() {
+                server = has_signs(task, language.id);
+                let step = lsp::task_step(task);
+                let selected = range.as_ref().map(FormatRange::chars);
+                if !server && self.start_lsp_task(step, id, sent.clone(), save, selected, None) {
+                    return Ok(());
+                }
+            }
+            LaunchSource::Rope(sent)
         };
-        let line_ending = doc.line_ending;
-        let root = self.editor.root().map(Path::to_path_buf);
-        let (configured, project, plugin) = self.format_command_at(
-            task,
-            language.id,
-            project.as_ref(),
-            doc.path.as_deref().or(root.as_deref()),
-        );
-        if configured.is_none()
-            && let Some(plugin) = self.plugin_formatter(task, language.id)
-        {
-            return self.start_plugin_format(plugin.to_owned(), id, save, range.is_some());
-        }
-        let place = doc.path.as_deref().or(root.as_deref());
-        let bins = plugin.and_then(|_| self.plugin_bins_at(task, language.id, place));
-        let needs = plugin.and_then(|_| self.plugin_tool_needs_at(task, language.id, place));
-        let plugin = plugin.map(|command| (language.id, command.clone(), bins));
-        let configured = configured.cloned();
-        let project = project.cloned();
-        let path = match doc.path.clone() {
+        let path = match doc_path {
             Some(path) => path,
             None if language.id == "text" => {
                 return Err(FormatError::Unavailable(
@@ -665,6 +737,8 @@ impl App {
             project,
             plugin,
             missing: None,
+            server,
+            sign: None,
         };
         // 选择工具要逐级检查项目中的文件，在后台进行，选好后由 [`App::poll_formatting`] 继续处理。
         self.format.planning.push((id, save));
@@ -682,8 +756,13 @@ impl App {
                     Plan::for_plugin(task, language, &path, root, command, bins.as_deref())
                 }
                 None => Plan::for_task(task, language, &path, root, configured.as_deref()),
-            }
-            .and_then(|plan| fit(plan, &launch, &formatter));
+            };
+            launch.sign = plan
+                .as_ref()
+                .ok()
+                .filter(|plan| plan.has_sign())
+                .map(|plan| plan.tool().into_owned());
+            let plan = plan.and_then(|plan| fit(plan, &launch, &formatter));
             let _ = sender.send((launch, plan));
         });
         Ok(())
@@ -745,6 +824,7 @@ impl App {
                 self.format.running.push(Running {
                     id,
                     task,
+                    organize: false,
                     source: RunningSource::Rope(sent.clone()),
                     save,
                     partial: plan.is_restricted(),
@@ -752,6 +832,7 @@ impl App {
                     shown: false,
                     cancel: cancel.clone(),
                     call: None,
+                    lsp: None,
                 });
                 let job = Job {
                     plan,
@@ -773,6 +854,7 @@ impl App {
                 self.format.running.push(Running {
                     id,
                     task,
+                    organize: false,
                     source: RunningSource::Large {
                         revision,
                         line_ending,
@@ -785,6 +867,7 @@ impl App {
                     shown: false,
                     cancel: cancel.clone(),
                     call: None,
+                    lsp: None,
                 });
                 let job = LargeJob {
                     plan,
@@ -927,6 +1010,9 @@ impl App {
                 Some(need) => self.notify_missing_program(&need),
                 None => {}
             }
+            if launch.server && self.launch_lsp(&launch) {
+                continue;
+            }
             if let Err(e) = plan.and_then(|plan| self.launch(launch, plan)) {
                 if save {
                     self.save_step_done(task, id, note_for(task, e));
@@ -949,6 +1035,9 @@ impl App {
             return;
         };
         let running = self.format.running.remove(index);
+        if running.organize {
+            return self.imports_organized(id, running.source, result);
+        }
         let task = running.task;
 
         let output = match result {
@@ -1175,9 +1264,11 @@ impl App {
         let caret_row = doc.row_at(doc.selection.head) as f64;
         let on_screen = caret_row >= scroll.floor() && caret_row < scroll + visible;
         let top = doc.text().line_start(doc.line_of_row(scroll as usize));
+        let had_changes = !changes.is_empty();
         let Some(top) = doc.apply_formatted(sent, changes, top) else {
             return false;
         };
+        let lsp_attached = doc.lsp_attached();
 
         let scroll = if on_screen {
             doc.row_at(doc.selection.head) as f64 - (caret_row - scroll)
@@ -1189,6 +1280,9 @@ impl App {
             scroll.clamp(0.0, (doc.row_count() as f64 - 2.0).max(0.0)),
         );
 
+        if had_changes && lsp_attached {
+            self.sync_lsp_documents();
+        }
         if self.editor.active().map(|d| d.id) == Some(id) {
             self.relayout();
             self.clamp_scroll();
@@ -1205,6 +1299,7 @@ impl App {
             let running = self.format.running.remove(index);
             running.cancel.cancel();
             self.cancel_plugin_call(running.call);
+            self.cancel_lsp_call(running.lsp);
         }
         self.format.planning.retain(|(d, _)| *d != id);
         self.format.notes.retain(|(d, _)| *d != id);
@@ -1217,6 +1312,7 @@ impl App {
         for running in std::mem::take(&mut self.format.running) {
             running.cancel.cancel();
             self.cancel_plugin_call(running.call);
+            self.cancel_lsp_call(running.lsp);
         }
         self.format.planning.clear();
         self.format.notes.clear();
@@ -1228,10 +1324,14 @@ impl App {
             || self.format.planning.iter().any(|(d, _)| *d == id)
     }
 
-    /// 返回状态栏应显示进度的任务种类（「正在格式化…」或「正在修复…」）；
-    /// 没有需要显示的任务时返回 `None`。
-    pub(crate) fn format_in_progress(&self) -> Option<Task> {
-        self.format.running.iter().find(|r| r.shown).map(|r| r.task)
+    /// 返回状态栏应显示的进度（例如「正在格式化…」），没有需要显示的任务时返回 `None`。
+    pub(crate) fn format_in_progress(&self) -> Option<&'static str> {
+        let running = self.format.running.iter().find(|r| r.shown)?;
+        Some(match running.task {
+            _ if running.organize => t!("workspace-status-organizing-imports"),
+            Task::Format => t!("workspace-status-formatting"),
+            Task::Fix => t!("workspace-status-fixing"),
+        })
     }
 
     /// 对运行超过 [`SHOW_PROGRESS`] 仍未结束的任务重绘一次，使状态栏显示「正在格式化…」，并发出
@@ -1239,7 +1339,9 @@ impl App {
     ///
     /// 返回下一次需要唤醒的时刻，没有待显示的任务和等待中的请求时返回 `None`。
     pub(in crate::app) fn format_progress_tick(&mut self, now: Instant) -> Option<Instant> {
-        let mut next = self.plugin_calls_tick(now);
+        let mut next = (self.plugin_calls_tick(now).into_iter())
+            .chain(self.lsp_calls_tick(now))
+            .min();
         let mut show = false;
         for running in self.format.running.iter_mut().filter(|r| !r.shown) {
             let at = running.started + SHOW_PROGRESS;

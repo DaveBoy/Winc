@@ -30,9 +30,10 @@ impl App {
                     Some(MenuTarget::PreviewProviders(_, options, _)) => {
                         MenuLabel::plain(options.get(i).map_or("", |(_, s)| s.as_str()))
                     }
-                    Some(MenuTarget::PageSelect(_, _, options, _)) => {
+                    Some(MenuTarget::PageSelect(_, _, options, ..)) => {
                         MenuLabel::plain(options.get(i).map_or("", String::as_str))
                     }
+                    Some(MenuTarget::PluginNotes(menu)) => MenuLabel::plain(menu.title(i)),
                     _ => MenuLabel::plain(""),
                 }
             }
@@ -56,6 +57,26 @@ impl App {
                     .and_then(|c| c.list(id))
                     .map_or("", |l| l.name.as_str());
                 MenuLabel::plain(name)
+            }
+            MenuCommand::GitResolveConflict(side) => {
+                let root = match self.overlays.context_menu.as_ref().map(|m| &m.target) {
+                    Some(MenuTarget::CommitFile(root, _)) => Some(root.as_path()),
+                    _ => self.git.root.as_deref(),
+                };
+                let targets = root
+                    .and_then(|r| self.status_in(r, winc_editor::git::Status::conflict_targets))
+                    .unwrap_or([None, None]);
+                let title = match side {
+                    winc_editor::git::ConflictSide::Ours => match targets[0].as_deref() {
+                        Some(target) => t!("git-conflict-use-current-target", target = target),
+                        None => t!("git-conflict-use-current").to_owned(),
+                    },
+                    winc_editor::git::ConflictSide::Theirs => match targets[1].as_deref() {
+                        Some(target) => t!("git-conflict-use-incoming-target", target = target),
+                        None => t!("git-conflict-use-incoming").to_owned(),
+                    },
+                };
+                MenuLabel::plain(&title)
             }
             MenuCommand::PluginButton(index) => MenuLabel::plain(&self.plugin_button_title(index)),
             MenuCommand::OpenWith(index) => MenuLabel::plain(&self.open_with_label(index)),
@@ -106,6 +127,19 @@ impl App {
             MenuCommand::MarkdownBlock(op) => MenuLabel::plain(op.label()),
             MenuCommand::GroupFolder(i, j) => self.group_folder_label(i, j),
             MenuCommand::ShowTab(i) | MenuCommand::CompareWithTab(i) => self.tab_list_label(i),
+            MenuCommand::ShowTableSheet(i) => {
+                let name = self
+                    .active_table()
+                    .and_then(|v| v.table())
+                    .and_then(|t| t.sheets.get(i))
+                    .map(|s| s.name.as_str())
+                    .unwrap_or("");
+                if name.is_empty() {
+                    MenuLabel::plain(&t!("preview-table-sheet", number = i + 1))
+                } else {
+                    MenuLabel::plain(name)
+                }
+            }
             MenuCommand::CompareWithActive => {
                 let name = self.editor.active().map(|doc| doc.name().into_owned());
                 let name = name.unwrap_or_default();
@@ -194,6 +228,20 @@ impl App {
                     tooltip: None,
                 }
             }
+            MenuCommand::TerminalPosition(right) | MenuCommand::TerminalTabPosition(right)
+                if matches!(
+                    self.overlays.context_menu.as_ref().map(|m| &m.target),
+                    Some(MenuTarget::TerminalMore(..))
+                ) =>
+            {
+                let key = match (command, right) {
+                    (MenuCommand::TerminalPosition(_), true) => t!("terminal-dock-right"),
+                    (MenuCommand::TerminalPosition(_), false) => t!("terminal-dock-bottom"),
+                    (_, true) => t!("terminal-tabs-right"),
+                    (_, false) => t!("terminal-tabs-top"),
+                };
+                MenuLabel::plain(key)
+            }
             MenuCommand::PickSearchHistory(i) => {
                 let title = self
                     .state
@@ -238,6 +286,28 @@ impl App {
                     title: shell.as_ref().map(|s| s.name.clone()).unwrap_or_default(),
                     subtitle: shell.map(|s| s.command),
                     tooltip: None,
+                }
+            }
+            MenuCommand::PickTerminal(index, pane) => {
+                let Some(tab) = self.terminal.tabs.get(index) else {
+                    return MenuLabel::plain("");
+                };
+                match pane {
+                    None => MenuLabel {
+                        title: tab.label().to_owned(),
+                        subtitle: tab.group_status_text(),
+                        tooltip: None,
+                    },
+                    Some(at) => {
+                        let Some(p) = tab.split_order().get(at).copied() else {
+                            return MenuLabel::plain("");
+                        };
+                        MenuLabel {
+                            title: format!("{} · {}", at + 1, p.label()),
+                            subtitle: p.status_text(),
+                            tooltip: None,
+                        }
+                    }
                 }
             }
             MenuCommand::Zoom(i) => MenuLabel {

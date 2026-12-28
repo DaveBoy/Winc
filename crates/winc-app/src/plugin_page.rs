@@ -17,6 +17,7 @@ mod code;
 mod controls;
 mod flow;
 mod grow;
+mod item_tree;
 mod media;
 mod memory;
 mod rich;
@@ -26,6 +27,7 @@ mod typeset;
 pub(crate) use code::{CodeLines, code_line, code_size};
 pub(crate) use controls::{COMPACT_CHEVRON, COMPACT_GAP, COMPACT_ICON, COMPACT_PAD};
 pub(crate) use flow::TAB_PAD;
+pub(crate) use item_tree::TreeRows;
 pub(crate) use rich::{RichLines, TONE_PAD, rich_font, rich_line};
 pub(crate) use selection::PagePoint;
 pub(crate) use typeset::TypesetRow;
@@ -44,10 +46,10 @@ const MAX_WIDTH: f32 = 720.0;
 /// 页面不窄于 600 逻辑像素时，正文列两侧的留白。
 const SIDE_PAD: f32 = 32.0;
 /// 页面较窄时正文列两侧的留白。
-const SIDE_PAD_NARROW: f32 = 20.0;
+const SIDE_PAD_NARROW: f32 = 12.0;
 /// 标签和预览中页面上下的留白。
 const TAB_PAGE_PAD: f32 = 16.0;
-/// 编辑区右边的面板中页面上下的留白。
+/// 编辑区右边的面板中页面底部的留白（与窄页左右留白对称；顶部与窗口顶栏按钮居中对齐）。
 const PANEL_PAGE_PAD: f32 = 12.0;
 /// 终端停靠栏中页面上下的留白。
 const DOCK_PAGE_PAD: f32 = 8.0;
@@ -59,7 +61,15 @@ const TEXT_LEADING: f32 = 1.55;
 const HEADING_LEADING: f32 = 1.4;
 /// 按钮的高度（逻辑像素）。
 pub(crate) const BUTTON_H: f32 = 28.0;
-/// 标签条和折叠面板标题的高度（逻辑像素）。
+/// 紧凑药丸标签按钮的高度（逻辑像素）。
+pub(crate) const CHIP_H: f32 = 24.0;
+/// 代码块的水平和垂直内边距（逻辑像素），与卡片 10/8 网格一致。
+pub(crate) const CODE_PAD_X: f32 = 10.0;
+pub(crate) const CODE_PAD_Y: f32 = 8.0;
+/// 左侧竖线引导轨容器的左缩进（逻辑像素），与披露箭头及 16px 工具图标文字齐平。
+pub(crate) const RAIL_PAD: f32 = 30.0;
+/// 轻量内联披露折叠标题的高度（逻辑像素），与单行交互工具行保持一致（28px）。
+pub(crate) const DISCLOSURE_H: f32 = 28.0;
 pub(crate) const TAB_H: f32 = 30.0;
 /// 列表相邻两项之间的间距（逻辑像素）。
 pub(crate) const LIST_GAP: f32 = 4.0;
@@ -122,6 +132,8 @@ pub(crate) struct ListItem {
 pub(crate) struct TabTitle {
     /// 标题文字。
     pub text: String,
+    /// 标题的标识，见 [`crate::app::plugins::pages::title_mark`]。
+    pub mark: u64,
     /// 左边的位置（逻辑像素）。
     pub x: f32,
     /// 上沿的位置（逻辑像素），标题放不下一排时换到下一排。
@@ -135,6 +147,8 @@ pub(crate) struct TabTitle {
 pub(crate) enum RowKind {
     /// 视口内自行滚动的文档。
     DocumentView(Arc<str>, crate::app::plugins::pages::DocumentSpec),
+    /// 由插件绘制的画布。
+    Canvas(Arc<str>, crate::app::plugins::code::views::CanvasSpec),
     /// 可激活节点的完整范围，排在内容之前，包含内边距和行间空白。
     Activation(Arc<str>),
     /// 标题，值为折行后的各行文字。
@@ -145,8 +159,8 @@ pub(crate) enum RowKind {
     Muted(Lines),
     /// 带样式的段落。
     Rich(RichLines),
-    /// 代码块，值为各行，每行是按位置排列的着色段。
-    Code(CodeLines),
+    /// 代码块，值为各行（每行是按位置排列的着色段）及可选的右侧行内动作按钮。
+    Code(CodeLines, Option<crate::app::plugins::pages::CodeAction>),
     /// 链接。
     Link {
         /// 折行后的各行文字。
@@ -163,14 +177,18 @@ pub(crate) enum RowKind {
         /// 记号一列的宽度，项文字从这里起排。
         indent: f32,
     },
-    /// 进度条。
+    /// 进度条或行内旋转加载指示器。
     Progress {
-        /// 进度，千分之几。
-        permille: u16,
+        /// 进度，千分之几；为 `None` 时表示不确定进度的加载条。
+        permille: Option<u16>,
         /// 条上方折行后的说明，没有说明时为空。
         caption: Lines,
-        /// 条的色调。
+        /// 条或转圈的色调。
         tone: Option<Tone>,
+        /// 是否绘制为行内原生旋转圆弧。
+        spinner: bool,
+        /// 细加载条是否铺满面板左右边缘。
+        bleed: bool,
     },
     /// 独立裁剪的容器，子行纵坐标从内边距下沿算起。
     Container {
@@ -184,16 +202,28 @@ pub(crate) enum RowKind {
         click: Option<Arc<str>>,
         /// 是否用选中行的底色绘制，只用于非卡片容器。
         selected: bool,
+        /// 仅在指针悬停或内部控件聚焦时绘制内容。
+        hover_reveal: bool,
         /// 接收放下的文件时发回插件的标识。
         drop: Option<Arc<str>>,
         /// 卡片的选中状态。
         card: Option<bool>,
+        /// 是否用无边框轻底色表面绘制。
+        surface: bool,
+        /// 是否用左侧 1px 细竖线引导轨样式绘制。
+        rail: bool,
+        /// 是否作为悬浮弹层绘制在锚点上方，不占据文档流高度。
+        float_above: bool,
+        /// 展开收起过渡比例（1.0 为完全展开，< 1.0 时裁剪并淡入淡出）。
+        reveal: f32,
         /// 上下内边距。
         pad: f32,
         /// 可滚动容器的标识。
         key: Option<Arc<str>>,
         /// 背景图的来源和显示尺寸（逻辑像素），固定在容器可见区域的正中。
         backdrop: Option<(MediaSource, (f32, f32))>,
+        /// 是否含占满正文列的树形列表，见 [`TreeRows::full`]。
+        full: bool,
         /// 子行及其纵向索引。
         content: Arc<Laid>,
     },
@@ -209,6 +239,12 @@ pub(crate) enum RowKind {
         compact: bool,
         /// 是否用强调色绘制。
         primary: bool,
+        /// 是否用轻量无底色样式绘制（悬停时显现底色）。
+        subtle: bool,
+        /// 是否用紧凑药丸标签样式绘制。
+        chip: bool,
+        /// 药丸标签右侧是否绘制内联关闭「×」记号。
+        dismiss: bool,
         /// 是否不可点击。
         disabled: bool,
         /// 悬停时的提示。
@@ -241,7 +277,10 @@ pub(crate) enum RowKind {
         columns: usize,
     },
     /// 分隔线。
-    Separator,
+    Separator {
+        /// 是否铺满面板左右边缘。
+        bleed: bool,
+    },
     /// 排版引擎排好的一块 Markdown、公式或表格。
     Typeset(TypesetRow),
     /// 图片和热点坐标的缩放比例。
@@ -256,6 +295,12 @@ pub(crate) enum RowKind {
         titles: Vec<TabTitle>,
         /// 打开的标签页。
         open: Option<u16>,
+        /// 底部分隔线是否铺满面板左右边缘。
+        bleed: bool,
+        /// 底部分隔线上是否绘制加载进度滑条。
+        loading: bool,
+        /// 每个标签右侧是否绘制内联关闭按钮。
+        closable: bool,
     },
     /// 折叠面板中的一个标题。
     AccordionHead {
@@ -263,13 +308,19 @@ pub(crate) enum RowKind {
         key: Arc<str>,
         /// 第几个子节点的标题。
         index: u16,
+        /// 是否为轻量无底色披露行样式。
+        subtle: bool,
         /// 标题文字。
         title: String,
+        /// 标题的标识，见 [`crate::app::plugins::pages::title_mark`]。
+        mark: u64,
         /// 这个子节点是否打开。
         open: bool,
         /// 键盘是否作用于这个子节点，焦点在折叠面板上时它显示焦点。
         cursor: bool,
     },
+    /// 树形列表的标识和各行。
+    Tree(Arc<str>, TreeRows),
 }
 
 /// 页面中的一行，位置相对所在块的左上角。
@@ -312,6 +363,8 @@ impl PageRow {
             }
             RowKind::Activation(own)
             | RowKind::Anim(own, ..)
+            | RowKind::Tree(own, _)
+            | RowKind::Canvas(own, _)
             | RowKind::Link { key: own, .. }
             | RowKind::TabStrip { key: own, .. } => **own == *key,
             RowKind::AccordionHead {
@@ -338,6 +391,7 @@ impl PageRow {
             key: id,
             titles,
             open: Some(at),
+            ..
         } = &self.kind
             && &**id == key
         {
@@ -502,6 +556,9 @@ pub(crate) struct TopBlock {
     pub laid: Arc<Laid>,
 }
 
+/// 截短后的标签：可用宽度的位模式和是否从末尾截短，然后是原文和截短的结果。
+pub(crate) type Labels = HashMap<(u32, bool), HashMap<String, String>>;
+
 /// 决定排版结果的字体参数：正文字号和界面字体的一项度量。字体设置改变时布局随之重排。
 pub(crate) type PageFont = [f32; 2];
 
@@ -561,11 +618,22 @@ pub(crate) struct FieldTail {
     pub starts: crate::field::Rows,
 }
 
-type CellTokens = (
-    u64,
-    Arc<str>,
-    Arc<std::sync::OnceLock<Vec<winc_syntax::TokenKind>>>,
-);
+/// 代码框的着色，由后台任务计算，算完之前沿用按编辑位置移动的上一次结果。
+#[derive(Debug)]
+pub(crate) struct CellTokens {
+    /// 所着色的文字版本。
+    pub revision: u64,
+    /// 所着色的语言。
+    pub language: Arc<str>,
+    /// 所着色的文字，过长而不着色时为空。
+    pub text: Arc<String>,
+    /// 后台任务是否已提交，任务满额时在以后的帧中重试。
+    pub started: bool,
+    /// 后台任务写入的逐字节词法类别。
+    pub result: Arc<std::sync::OnceLock<Vec<winc_syntax::TokenKind>>>,
+    /// 结果写入之前使用的逐字节词法类别。
+    pub interim: Vec<winc_syntax::TokenKind>,
+}
 
 /// 由窗格布局持有的输入框绘制缓存。
 #[derive(Debug, Default)]
@@ -578,7 +646,7 @@ pub(crate) struct FieldPaint {
     pub measured: Option<(u64, f32, Font, f32, f32, f32)>,
     /// 本帧需要详细坐标。
     pub used: bool,
-    /// 文字版本、语言与逐字节词法类别。
+    /// 代码框的着色。
     pub tokens: Option<CellTokens>,
     /// 上次在各层容器内定位的文字版本、光标位置和折行方向。
     pub follow: Option<(u64, usize, bool)>,
@@ -599,8 +667,8 @@ pub(crate) struct PageLayout {
     pub placement: (f32, f32, f32),
     /// 各输入框的绘制缓存。
     pub wraps: HashMap<String, FieldPaint>,
-    /// 仅保存当前布局中需要截短的标签，按可用宽度和原文查找。
-    pub labels: HashMap<u32, HashMap<String, String>>,
+    /// 仅保存当前布局中需要截短的标签，按可用宽度、截法和原文查找。
+    pub labels: Labels,
     /// 滑块和播放控件的读数按取值缓存。
     pub readouts: HashMap<Arc<str>, (crate::app::plugins::pages::controls::Thumbs, String)>,
     /// 绘制时可见项序号的缓冲区。
@@ -638,37 +706,42 @@ pub(crate) struct PageLayout {
     pub height: f32,
     /// 上次绘制时内容滚动的上限（逻辑像素）。
     pub max_scroll: f32,
-    /// 上次绘制时的视口高度和页面上下的留白。
+    /// 上次绘制时的视口高度和页面顶部的留白。
     pub viewport: (f32, f32),
     /// 页面和各层容器的可见滚动条。
     pub bars: PageBars,
 }
 
 /// 返回页面区域 `area` 中正文列的左边和宽度（逻辑像素）。
-pub(crate) fn page_column(area: Rect, wide: bool) -> (f32, f32) {
-    let pad = if area.w >= 600.0 {
+pub(crate) fn page_column(area: Rect, wide: bool, panel: bool) -> (f32, f32) {
+    let pad = if !panel && area.w >= 600.0 {
         SIDE_PAD
     } else {
         SIDE_PAD_NARROW
     };
     let width = (area.w - pad * 2.0)
-        .clamp(1.0, if wide { 1200.0 } else { MAX_WIDTH })
+        .clamp(1.0, if wide || panel { 1200.0 } else { MAX_WIDTH })
         .floor();
     let left = (area.x + (area.w - width) / 2.0).round();
     (left, width)
 }
 
-/// 返回页面 `page` 的内容上下的留白（逻辑像素），随页面所在的位置取值。侧栏视图和收缩栏的内容
-/// 紧接标题行，与文件树到标题行的间距相同。
-pub(crate) fn page_pad(page: &PluginPage) -> f32 {
+/// 返回页面 `page` 内容顶部和底部的留白 `(top, bottom)`（逻辑像素），随页面所在的位置取值。
+/// 侧栏视图和收缩栏的内容紧接标题行，与文件树到标题行的间距相同；编辑区右边的面板首行与窗口
+/// 顶栏水平对齐（顶部留白匹配 `TOP_BAR` 中按钮的居中偏移），底部与窄页左右留白对称。
+pub(crate) fn page_pad(page: &PluginPage) -> (f32, f32) {
     if page.sidebar || page.section {
-        winc_theme::SIDEBAR_LIST_GAP
+        let pad = winc_theme::SIDEBAR_LIST_GAP;
+        (pad, pad)
     } else if page.panel {
-        PANEL_PAGE_PAD
+        (
+            ((winc_theme::TOP_BAR - BUTTON_H) / 2.0).round(),
+            PANEL_PAGE_PAD,
+        )
     } else if page.dock {
-        DOCK_PAGE_PAD
+        (DOCK_PAGE_PAD, DOCK_PAGE_PAD)
     } else {
-        TAB_PAGE_PAD
+        (TAB_PAGE_PAD, TAB_PAGE_PAD)
     }
 }
 

@@ -66,6 +66,11 @@ impl App {
                     }
                 }
             }
+            MenuTarget::PageImage(doc, source) => {
+                if command == MenuCommand::CopyImage && self.page_visible(doc) {
+                    self.copy_page_image(doc, &source);
+                }
+            }
             MenuTarget::PreviewProviders(doc, choices, _) => {
                 if self.editor.active().is_some_and(|d| d.id == doc)
                     && let MenuCommand::PageOption(i) = command
@@ -76,7 +81,12 @@ impl App {
                     );
                 }
             }
-            MenuTarget::PageSelect(doc, id, options, _) => {
+            MenuTarget::PluginNotes(notes) => {
+                if let MenuCommand::PageOption(index) = command {
+                    self.plugin_note_chosen(&notes, index);
+                }
+            }
+            MenuTarget::PageSelect(doc, id, options, ..) => {
                 if let MenuCommand::PageOption(index) = command {
                     self.choose_page_option(doc, &id, &options, index);
                 }
@@ -657,13 +667,6 @@ impl App {
                 self.settings_choose_tool(tool_setting(task, id), command)
             }
             MenuTarget::LspServer(id, slot) => self.settings_choose_lsp(id, slot, command),
-            MenuTarget::AddLspLanguage => {
-                if let MenuCommand::Language(i) = command
-                    && let Some(&language) = self.editor.languages().get(i)
-                {
-                    self.settings_add_lsp_language(language);
-                }
-            }
             MenuTarget::Keymap => match command {
                 MenuCommand::KeymapPreset(preset) => self.set_keymap_preset(preset),
                 MenuCommand::ImportKeymap(i) => self.import_keymap(i),
@@ -764,6 +767,11 @@ impl App {
                     self.activate_tab(i);
                 }
             }
+            MenuTarget::TableSheets => {
+                if let MenuCommand::ShowTableSheet(i) = command {
+                    self.select_table_sheet(i);
+                }
+            }
             MenuTarget::Lsp(id) => {
                 self.run_lsp_command(command, id);
             }
@@ -840,6 +848,40 @@ impl App {
                 MenuCommand::NewSshTerminal => self.open_terminal_host_picker(),
                 _ => {}
             },
+            MenuTarget::TerminalMore(dock, shown_aux) => match command {
+                MenuCommand::NewTerminalShell(i) => self.new_terminal_with_shell(i),
+                MenuCommand::NewSshTerminal => self.open_terminal_host_picker(),
+                MenuCommand::TerminalPosition(right) => self.set_terminal_position(right),
+                MenuCommand::TerminalTabPosition(right) => self.set_terminal_tab_position(right),
+                MenuCommand::MoveAuxTabs(right) => {
+                    if let Some(tab) = shown_aux {
+                        self.move_aux_tab(tab, right);
+                    }
+                }
+                MenuCommand::MoveOutline(position) => self.set_outline_position(position),
+                MenuCommand::SplitTerminal(axis) => self.split_terminal(axis),
+                MenuCommand::TerminalMaximize => self.toggle_terminal_maximized_dock(dock),
+                MenuCommand::MoveTerminalToDock(_) => self.move_terminal_to_other_dock(),
+                MenuCommand::MoveTerminalToEditor => self.move_terminal_to_editor(),
+                MenuCommand::RenameTerminal => self.open_terminal_rename(self.terminal.active),
+                MenuCommand::TerminalClear => self.clear_terminal(),
+                MenuCommand::TerminalFind => self.open_terminal_find(),
+                _ => {}
+            },
+            MenuTarget::TerminalPicker => {
+                if let MenuCommand::PickTerminal(index, pane) = command {
+                    if self.aux_tab_group(self.terminal.group_at) {
+                        self.hide_aux_tab(self.terminal.group_dock(self.terminal.group_at));
+                    }
+                    match pane {
+                        Some(at) => self.select_terminal_pane(index, at),
+                        None => {
+                            self.activate_terminal_tab(index);
+                            self.set_focus(Focus::Terminal);
+                        }
+                    }
+                }
+            }
             MenuTarget::TreeTools => match command {
                 MenuCommand::ToggleOpenEditors => self.toggle_open_editors_visible(),
                 MenuCommand::ToggleOutlineSection => {
@@ -955,6 +997,11 @@ impl App {
                 self.start_new_entry(command == MenuCommand::NewFolder);
             }
             MenuCommand::TreeFilter => self.open_tree_filter(),
+            MenuCommand::TreeSortOrder(i) => {
+                if let Some(&choice) = winc_config::TreeSortOrder::ALL.get(i) {
+                    self.set_tree_sort_order(choice);
+                }
+            }
             MenuCommand::AddFolder => self.ask_add_folder(),
             MenuCommand::RemoveFolder => self.remove_folder(&target),
             MenuCommand::OpenWithDefaultApp => self.open_with_default_app(&target),
@@ -1108,10 +1155,7 @@ impl App {
                     return;
                 }
                 MenuCommand::RenameTerminal => {
-                    self.focus_editor_terminal_document(id);
-                    if self.activate_editor_terminal() {
-                        self.open_terminal_rename(self.terminal.active);
-                    }
+                    self.open_editor_terminal_rename(id);
                     return;
                 }
                 _ => {}
@@ -1179,6 +1223,7 @@ impl App {
             }
             MenuCommand::Close => self.close_tabs(selection()),
             MenuCommand::MoveToNewWindow => self.move_tabs_to_new_window(&selection()),
+            MenuCommand::CopyToNewWindow => self.copy_tabs_to_new_window(&selection()),
             MenuCommand::MoveToOtherWindow => self.move_tabs_to_other_window(&selection()),
             MenuCommand::SplitRight | MenuCommand::SplitDown => {
                 self.activate_tab(index);

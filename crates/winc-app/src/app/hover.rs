@@ -181,22 +181,26 @@ impl Hover {
             self,
             Hover::TreeTool(_)
                 | Hover::TerminalHeader(
-                    terminal::HeaderHit::Position
+                    terminal::HeaderHit::New
+                        | terminal::HeaderHit::Tab(_)
+                        | terminal::HeaderHit::Pane(..)
+                        | terminal::HeaderHit::More
+                        | terminal::HeaderHit::OutlineFold
+                        | terminal::HeaderHit::AuxClose(_)
                         | terminal::HeaderHit::SearchDialog
                         | terminal::HeaderHit::Maximize
-                        | terminal::HeaderHit::Editor
                         | terminal::HeaderHit::Panel
                         | terminal::HeaderHit::Split
-                        | terminal::HeaderHit::ShellMenu
+                        | terminal::HeaderHit::TerminalPicker
                         | terminal::HeaderHit::Find(_)
                         | terminal::HeaderHit::Hide
-                        | terminal::HeaderHit::AuxClose(crate::app::AuxTab::Result(None))
                         | terminal::HeaderHit::Run(_),
                 )
                 | Hover::Status(
                     StatusItem::Position
                         | StatusItem::Debug
                         | StatusItem::Lsp
+                        | StatusItem::Remote
                         | StatusItem::PluginPanel(_)
                         | StatusItem::Plugin(_)
                 )
@@ -237,7 +241,9 @@ impl Hover {
                         | debug::DebugHit::CopyOutput
                         | debug::DebugHit::ClearOutput
                 )
-                | Hover::MarkdownToc(preview::markdown::TocTarget::Pin)
+                | Hover::MarkdownToc(
+                    preview::markdown::TocTarget::Pin | preview::markdown::TocTarget::Heading(_),
+                )
                 | Hover::MarkdownInsert(..)
                 | Hover::MarkdownLink(_)
                 | Hover::MarkdownLinkText(_)

@@ -261,6 +261,13 @@ impl App {
         self.commit_all_repositories() && self.git.repositories.len() >= 2
     }
 
+    /// 提交时是否一并提交其他仓库：修改上一次提交、当前仓库有合并或变基进行中时只提交当前仓库。
+    pub(super) fn commit_includes_others(&self) -> bool {
+        self.commit_shows_others()
+            && !self.git.commit.amend
+            && (self.git.status.as_ref()).is_some_and(|s| s.operation.is_none())
+    }
+
     /// 返回多仓库时当前仓库那一节以外的各行，按仓库列表的顺序；当前仓库的位置是一行
     /// [`OtherRow::Current`]，它的改动列表画在那一行下面。不列出其他仓库时为空。
     ///
@@ -774,7 +781,7 @@ impl App {
 
     /// 会随这次提交一并提交（「提交并推送」时也一并推送）的其他仓库，写成仓库列表里的名字。
     pub(crate) fn other_commit_names(&self) -> Vec<String> {
-        if self.git.commit.amend || !self.commit_shows_others() {
+        if !self.commit_includes_others() {
             return Vec::new();
         }
         let roots: Vec<PathBuf> = match self.git.commit.staging() {
@@ -1044,7 +1051,7 @@ impl App {
     /// 勾上、没有按处取消勾选的；暂存区视图中暂存了、工作区里没有另外改动的）。修改上一次提交、
     /// 有合并或变基进行中的仓库不一并提交，也不格式化。
     pub(super) fn other_reformat_paths(&self) -> Vec<(PathBuf, PathBuf)> {
-        if !self.commit_shows_others() || self.git.commit.amend {
+        if !self.commit_includes_others() {
             return Vec::new();
         }
         let root = self.git.root.as_deref();
@@ -1153,7 +1160,7 @@ impl App {
         if !self.save_dirty_documents(&unsaved) {
             return;
         }
-        let mut touched = Vec::new();
+        let mut touched = StagePaths::default();
         {
             let mut summaries = (self.git.summaries.lock()).unwrap_or_else(PoisonError::into_inner);
             let Some(status) = summaries.get_mut(&root) else {
@@ -1181,7 +1188,7 @@ impl App {
 
     /// 队列中有等待的操作、且没有操作正在执行时，在后台执行下一步。
     fn pump_other_staging(&mut self) {
-        if self.git.commit.other_stage_running || self.git.root.is_none() {
+        if self.git.commit.other_stage_running {
             return;
         }
         let Some((other, on, paths)) = self.git.commit.other_stage_queue.pop_front() else {
@@ -1189,10 +1196,10 @@ impl App {
         };
         self.git.commit.other_stage_running = true;
         let sender = self.git.commit.results.0.clone();
-        self.run_git_job(move |git, _| {
-            let result = git.and_then(|git| match on {
-                true => git.stage(&other, &paths).map(drop),
-                false => git.unstage(&other, &paths),
+        self.spawn_git(UserEvent::GitCommit, move |tool| {
+            let result = tool.as_ref().map_err(unusable).and_then(|git| match on {
+                true => paths.stage(git, &other),
+                false => git.unstage(&other, &paths.files),
             });
             let _ = sender.send(Outcome::OtherStaged(result));
         });
@@ -1247,5 +1254,39 @@ impl Pick {
                     && commit.other_group_holds(root, *group, entry)
             }
         }
+    }
+}
+
+/// 一次提交依次写入几个仓库时，已经提交了的：失败时的说明里写明哪些仓库已经提交，用户不会
+/// 以为什么都没发生。
+#[derive(Default)]
+pub(super) struct CommittedIn {
+    /// 第一个新提交的提交号。
+    pub first: Option<String>,
+    /// 已经提交了的仓库的名字。
+    names: Vec<String>,
+}
+
+impl CommittedIn {
+    /// 记下仓库 `root` 已经提交，新提交号是 `oid`。
+    pub fn add(&mut self, root: &Path, oid: String) {
+        self.first.get_or_insert(oid);
+        self.names
+            .push(winc_editor::display_name(root).into_owned());
+    }
+
+    /// 仓库 `root` 提交失败（原因 `error`）时的说明：写明是哪个仓库，前面已经提交了的一并写出。
+    pub fn failed(&self, root: &Path, error: &str) -> String {
+        let name = winc_editor::display_name(root);
+        if self.names.is_empty() {
+            return format!("{name}: {error}");
+        }
+        let done = self.names.join(t!("common-list-separator"));
+        t!(
+            "git-commit-partial",
+            done = done,
+            name = name,
+            error = error
+        )
     }
 }

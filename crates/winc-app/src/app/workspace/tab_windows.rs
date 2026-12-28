@@ -38,6 +38,30 @@ impl App {
         }
     }
 
+    /// 把 `ids` 中能复制的文档（见 [`movable`]）复制一份并在新窗口中打开，原窗口中的标签页
+    /// 保持不变。副本包含执行复制时的当前内容（含未保存修改）。
+    pub(in crate::app) fn copy_tabs_to_new_window(&mut self, ids: &[DocumentId]) {
+        if self.link.key.is_none() {
+            return;
+        }
+        let documents: Vec<MovedTab> = ids
+            .iter()
+            .filter_map(|&id| {
+                let doc = self.editor.document(id).filter(|d| movable(d))?;
+                let copy = doc.clone_for_window(id)?;
+                Some(MovedTab {
+                    document: copy,
+                    wait: Default::default(),
+                })
+            })
+            .collect();
+        if !documents.is_empty() {
+            self.link
+                .shared
+                .request(Request::CopyToNewWindow(Handoff::new(documents)));
+        }
+    }
+
     /// 记录执行命令时的标签选择，由应用列出其他窗口。
     pub(in crate::app) fn move_tabs_to_other_window(&mut self, ids: &[DocumentId]) {
         if let Some(from) = self.link.key
@@ -148,7 +172,9 @@ impl App {
         }
         self.leave_other_panes(&ids);
         let mut waits = self.take_waits(&ids);
-        (self.take_tabs(&ids, false).into_iter())
+        let documents = self.take_tabs(&ids, false);
+        self.refresh_closed(&documents);
+        (documents.into_iter())
             .map(|document| MovedTab {
                 wait: waits.remove(&document.id).unwrap_or_default(),
                 document,
@@ -185,13 +211,18 @@ impl App {
     /// 窗格的最后，最后一个成为当前标签，恢复编辑区可见后焦点回到编辑区。
     ///
     /// 尚未读取的文档在原窗口的读取结果按原来的标识交回、不再使用，当前标签在本窗口重新读取。
+    /// 本窗口只有启动时新建的空白文件时，移入的文档替换它。
     pub(crate) fn adopt_documents(&mut self, documents: Vec<MovedTab>) {
         if documents.is_empty() {
             return;
         }
+        let startup = self.startup_file_index().and(self.startup_file);
         for MovedTab { document, wait } in documents {
             let index = self.editor.adopt_document(document);
             self.resume_wait(self.editor.documents[index].id, wait);
+        }
+        if let Some(startup) = startup {
+            self.discard_tab(startup);
         }
         self.make_room_for_editor();
         if self.git.panel.full {
@@ -200,6 +231,7 @@ impl App {
         self.set_focus(Focus::Editor);
         self.load_active_in_background();
         self.lsp_documents_changed();
+        self.watch_document_dirs();
         self.relayout();
         self.ensure_caret_visible();
         self.request_redraw();

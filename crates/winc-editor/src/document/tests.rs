@@ -577,6 +577,29 @@ fn large_file_refuses_to_save_after_external_change() {
 }
 
 #[test]
+fn a_background_save_does_not_mark_a_later_conversion_as_saved() {
+    use winc_backend::fs;
+
+    let dir = scratch("save-conversion");
+    let path = dir.join("lines.txt");
+    fs::write(&path, "a\nb\n").unwrap();
+    let mut doc = Document::open(DocumentId(1), path.clone()).unwrap();
+    let file = fs::open(&path, 0).unwrap().into_handle();
+    doc.text = Content::Large(Box::new(LargeText::open(file).unwrap()));
+    let job = doc.begin_save().unwrap().unwrap();
+    let converted = doc
+        .large_format_source()
+        .unwrap()
+        .convert_line_endings(LineEnding::CrLf, &Default::default())
+        .unwrap()
+        .unwrap();
+    assert!(doc.apply_formatted_large(doc.revision, converted, LineEnding::CrLf));
+    doc.finish_save(job.run()).unwrap();
+    assert!(doc.is_dirty());
+    fs::remove_all(&dir).unwrap();
+}
+
+#[test]
 fn large_files_save_in_the_background_while_editing() {
     let dir = scratch("large-background");
     let path = dir.join("big.log");
@@ -918,6 +941,32 @@ fn restore_page_after_load_preserves_adopted_bookmarks_breakpoints_and_folds() {
     assert!(editor.restore_page(index, "插件页面"));
     assert_eq!(editor.all_bookmarks().get(&path), Some(&marks));
     assert_eq!(editor.all_folds().get(&path), Some(&folds));
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 保存后磁盘 `mtime` 被透明加密驱动推进但解码出的内容、编码与换行均未变时，不触发重载，保留撤销历史。
+#[test]
+fn post_save_mtime_bump_with_identical_content_preserves_undo_history() {
+    let dir = scratch("post-save-mtime");
+    let path = dir.join("encrypted.c");
+    fs::write(&path, "int x = 1;\n").unwrap();
+
+    let mut doc = Document::open(DocumentId(1), path.clone()).unwrap();
+    doc.execute(Command::Insert("// header\n".into()), 10, 4);
+    doc.save().unwrap();
+
+    let later = SystemTime::now() + std::time::Duration::from_secs(10);
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+
+    assert_eq!(doc.sync_with_disk().unwrap(), DiskChange::Unchanged);
+    doc.execute(Command::Undo, 10, 4);
+    assert_eq!(doc.text().rope().unwrap().to_string(), "int x = 1;\n");
 
     fs::remove_dir_all(&dir).unwrap();
 }

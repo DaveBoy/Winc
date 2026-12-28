@@ -37,6 +37,7 @@ mod release_notes;
 mod shell_command;
 mod shell_integration;
 mod system;
+mod telemetry;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod trash;
 #[cfg(not(target_os = "macos"))]
@@ -71,6 +72,7 @@ use winc::{Envelope, Winc};
 ///
 /// 无需窗口的情形（输出用法或版本、把目标交给已在运行的 winc、参数有误）直接返回或退出进程。
 pub fn run() {
+    telemetry::note_process_start();
     // 作为 `git`、`ssh` 的 askpass 程序启动时不创建窗口。
     if let Some(code) = askpass::helper() {
         std::process::exit(code);
@@ -141,8 +143,6 @@ pub fn run() {
         winc_config::files::import_into_portable();
     }
 
-    // 配置中某个服务器的一项写了无法识别的键时，按内置服务器的设置节提示应写入的位置。
-    winc_config::set_settings_sections(winc_lsp::settings_section);
     winc_layout::set_shell_types_available(shell_integration::types_available);
 
     // 首次读取使用系统语言，确定界面语言后按需重新生成提示。
@@ -213,7 +213,7 @@ pub fn run() {
         std::process::exit(1);
     }
     let failed = shell_command::report_unreadable(&mut args);
-    if failed && args.targets.is_empty() {
+    if failed && args.targets.is_empty() && !args.stdin && args.diffs.is_empty() {
         std::process::exit(1);
     }
     let owner = std::env::var_os(app::terminal::TERMINAL_ENV).filter(|_| {
@@ -459,6 +459,7 @@ pub fn run() {
     let sort = crate::app::CommitSort::from_key(&state.commit_sort);
     app.git.commit.set_sort(sort);
     app.editor.diff_unified = app.config.diff_inline == Some(true);
+    app.editor.diff_aligned = app.config.diff_align_unchanged == Some(true);
     (app.editor).set_align_columns(app.config.align_columns != Some(false));
     (app.editor).set_render_controls(app.render_control_characters());
     app.editor.diff_collapse = app.config.diff_collapse_unchanged != Some(false);
@@ -495,6 +496,8 @@ pub fn run() {
         // 测量时没有状态文件：不记录版本，开始页也不显示「首次设置」。
         if app.store.state_path.is_some() {
             app.note_version();
+            app.note_language_plugins();
+            app.check_recent_paths();
         }
         // 从命令行打开的目录和文件同样记入「最近打开」。
         app.remember_workspace();
@@ -589,8 +592,8 @@ pub(crate) fn open_targets(editor: &mut Editor, args: &cli::Args) -> Opened {
 ///
 /// 只给出文件时不打开其所在的目录；带位置的目标（`文件:行` 等）选中该处。
 /// 不存在的文件打开为新文件，保存时才写入磁盘（见 [`Editor::open_tab_or_new`]）。
-/// 大文件只开标签不读取，留给窗口在后台读取（见 [`App::load_at_launch`]）。临时打开（`--wait`、
-/// `-`）时不接受目录。远端的目标（`ssh://`）跳过：连接之后才能打开，见 [`cli::remote_open`]。
+/// 普通启动时先开标签，恢复现场中的编码和书签后再读取。临时打开（`--wait`、`-`）时不接受
+/// 目录，直接读取小文件。远端的目标（`ssh://`）在连接之后打开，见 [`cli::remote_open`]。
 fn open_launch_targets(editor: &mut Editor, args: &cli::Args, wait_for_pages: bool) -> Opened {
     let mut problems = Vec::new();
     let mut jumps = Vec::new();
@@ -661,7 +664,7 @@ fn open_launch_targets(editor: &mut Editor, args: &cli::Args, wait_for_pages: bo
         {
             files.push(path);
         }
-        if winc_editor::opens_as_large(&target_path) {
+        if !args.one_off() || winc_editor::opens_as_large(&target_path) {
             if let Some(pos) = target.pos {
                 jumps.push((editor.documents[index].id, pos));
             }

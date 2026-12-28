@@ -29,6 +29,8 @@ pub(crate) struct PluginGitForm {
     entry: Option<Box<registry::Entry>>,
     /// 更新时按来源分组，手动 Git 每个仓库一组，市场共用一份索引。
     pub update: Vec<PluginGitUpdate>,
+    /// 用户已在市场安装前的风险警告弹窗中确认继续。
+    pub(super) risk_confirmed: bool,
 }
 
 impl PluginGitForm {
@@ -168,9 +170,6 @@ fn prepare_cloned(
 /// 临时目录内克隆仓库使用的子目录名。
 pub(super) const CLONE_DIR: &str = "repo";
 
-/// 官方插件仓库的地址。
-const OFFICIAL_PLUGINS_URL: &str = "https://github.com/DEEIX-AI/winc-plugins";
-
 /// 仓库地址 `url` 是否为官方插件仓库。
 pub(super) fn official_plugins(url: &str) -> bool {
     let source = winc_config::PluginSource {
@@ -179,7 +178,7 @@ pub(super) fn official_plugins(url: &str) -> bool {
         commit: String::new(),
         path: None,
     };
-    source.same_repository(OFFICIAL_PLUGINS_URL)
+    source.same_repository(official::REPOSITORY)
 }
 
 /// 克隆得到的提交号加上该提交中各插件目录的树对象号。读不出树对象号时不记录，照常安装。
@@ -246,6 +245,7 @@ fn registry_install(
     let mut selected = Vec::new();
     let mut results = Vec::new();
     let updating = form.entry.is_none();
+    let risk_confirmed = form.risk_confirmed;
     if let Some(chosen) = form.entry {
         // 只允许安装用户选择时看到的条目。
         let Some(entry) = index.entry(&chosen.id).filter(|item| **item == *chosen) else {
@@ -288,6 +288,7 @@ fn registry_install(
             results.push(match &archive {
                 Ok(bytes) => registry::prepare(entry, root, bytes, cancel).map(|mut prepared| {
                     prepared.updating = updating;
+                    prepared.risk_confirmed = risk_confirmed;
                     prepared
                 }),
                 Err(error) => Err(error.clone()),
@@ -330,6 +331,15 @@ impl App {
 
     /// 社区市场点「安装」后直接在后台拉取索引并下载，不弹下载模态框；复用后续安装与确认流程。
     pub(super) fn install_registry_plugin(&mut self, entry: registry::Entry) {
+        self.install_registry_plugin_with_risk(entry, false);
+    }
+
+    /// 同 [`Self::install_registry_plugin`]，用户已确认该条目的风险警告。
+    pub(super) fn install_registry_plugin_confirmed(&mut self, entry: registry::Entry) {
+        self.install_registry_plugin_with_risk(entry, true);
+    }
+
+    fn install_registry_plugin_with_risk(&mut self, entry: registry::Entry, risk_confirmed: bool) {
         if !self.plugins_enabled()
             || self.overlays.form_dialog.is_some()
             || self.plugins.as_ref().is_some_and(|p| p.git.cloning())
@@ -338,6 +348,7 @@ impl App {
         }
         let form = PluginGitForm {
             entry: Some(Box::new(entry)),
+            risk_confirmed,
             ..Default::default()
         };
         let (id, _, _) = self.start_plugin_git_job();
@@ -647,12 +658,18 @@ impl App {
             PluginGitOutcome::Prepared(prepared) => self.plugin_prepared(Ok(*prepared)),
             PluginGitOutcome::Choose(choice) => self.choose_plugins(*choice),
             PluginGitOutcome::Batch(results) => {
-                let mut prepared = Vec::new();
+                let (mut prepared, mut errors) = (Vec::new(), Vec::new());
                 for result in results {
                     match result {
                         Ok(plugin) => prepared.push(plugin),
-                        Err(error) => self.notify(NoticeKind::Error, error),
+                        Err(error) => errors.push(error),
                     }
+                }
+                if self.plugin_install_failed(errors, !prepared.is_empty()) {
+                    if let Some(plugins) = &mut self.plugins {
+                        plugins.updates.pending.extend(prepared);
+                    }
+                    return;
                 }
                 self.queue_plugin_installs(prepared);
             }
@@ -670,10 +687,8 @@ impl App {
                         DialogPart::Branch
                     };
                     self.request_redraw();
-                } else if self.is_settings_window() {
-                    self.show_settings_error(&error);
-                } else {
-                    self.notify(NoticeKind::Error, error);
+                } else if self.plugin_install_failed(vec![error], false) {
+                    return;
                 }
             }
         }

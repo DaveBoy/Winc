@@ -140,6 +140,7 @@ impl App {
             Settings => self.open_settings(),
             ExportSettings => self.pick(Pick::ExportSettings),
             OpenConfigFile => self.open_global_config(),
+            OpenProjectConfigFile => self.open_project_config(),
             ImportSettings => self.pick(Pick::ImportSettings),
             ReleaseNotes => self.open_release_notes(crate::release_notes::Scope::All),
             RecentNotices => self.open_notice_history(),
@@ -214,6 +215,7 @@ impl App {
             MoveToSplitRight => self.move_to_split(Axis::Row),
             MoveToSplitDown => self.move_to_split(Axis::Column),
             MoveToNewWindow => self.move_tabs_to_new_window(&self.tab_selection()),
+            CopyToNewWindow => self.copy_tabs_to_new_window(&self.tab_selection()),
             MoveToOtherWindow => self.move_tabs_to_other_window(&self.tab_selection()),
             Unsplit => self.unsplit_editor(),
             NextPane => self.cycle_pane(true),
@@ -611,7 +613,7 @@ impl App {
             ToggleSidebar => self.toggle_sidebar(),
             CollapseAllFolders => self.run_tree_tool(winc_layout::TreeTool::CollapseAll),
             FocusSidebar => self.focus_sidebar(),
-            ShowFiles => self.show_files(),
+            ShowFiles => self.toggle_files(),
             IncreaseFontSize => self.step_font_size(Some(true)),
             DecreaseFontSize => self.step_font_size(Some(false)),
             ResetFontSize => self.step_font_size(None),
@@ -939,10 +941,20 @@ impl App {
                 return matches!(self.focus, Focus::Editor | Focus::Picker)
                     && self.diff_source_path().is_some();
             }
+            // 对话框沿用搜索面板的键位，但它的结果不能替换，按键不作用于侧栏中的结果。
+            Action::ReplaceAllInFiles
+                if matches!(
+                    self.focus,
+                    Focus::SearchDialog | Focus::SearchMask | Focus::SearchExclude
+                ) =>
+            {
+                return false;
+            }
             Action::GitFocusChanges if self.git.root.is_none() => return false,
             Action::ToggleProblems if !self.lsp_problems_enabled() => return false,
             Action::RunConfiguration
             | Action::EditProjectSnippets
+            | Action::OpenProjectConfigFile
             | Action::CollapseAllFolders
             | Action::NewFileInCurrentFolder
             | Action::NewFileInRoot
@@ -1088,7 +1100,11 @@ impl App {
             action if action.markdown_only() && !self.markdown_keys() => return false,
             Action::EditRunConfigurations if self.editor.root().is_none() => return false,
             Action::StartDebugging if !self.can_start_debugging() => return false,
-            Action::StopDebugging if !self.debugging() && !self.debug_building() => return false,
+            Action::StopDebugging
+                if !self.debugging() && !self.debug_building() && !self.debug_waiting() =>
+            {
+                return false;
+            }
             Action::RestartDebugging
                 if !self.debugging()
                     || self.debug_building()
@@ -1117,7 +1133,7 @@ impl App {
                 return false;
             }
             Action::MoveToOtherWindow if !self.link.shared.others() => return false,
-            Action::MoveToNewWindow | Action::MoveToOtherWindow
+            Action::MoveToNewWindow | Action::CopyToNewWindow | Action::MoveToOtherWindow
                 if !self
                     .editor
                     .active()

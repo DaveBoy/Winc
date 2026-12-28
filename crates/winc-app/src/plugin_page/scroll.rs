@@ -71,7 +71,7 @@ impl PageLayout {
         page: &mut PluginPage,
         key: &str,
         caret: Option<(f32, f32)>,
-        (height, pad): (f32, f32),
+        (height, pad_top, pad_bottom): (f32, f32, f32),
     ) {
         let PageState::Ready(tree) = &page.state else {
             return;
@@ -99,6 +99,10 @@ impl PageLayout {
                             .iter()
                             .find_map(|row| row.focus_box(key, None));
                     }
+                    if let RowKind::Tree(id, rows) = &row.kind {
+                        let (y, h) = rows.cursor_box(page.view.trees.get(id))?;
+                        return Some((row.y + y, h));
+                    }
                     row.focus_box(key, page.option_cursor(key))
                 })
                 .unwrap_or((pos.y, pos.h));
@@ -118,11 +122,16 @@ impl PageLayout {
             None
         };
         if let Some((top, h)) = target {
-            let margin = caret
-                .map_or(pad, |(_, line)| line)
-                .min(((height - h) * 0.5).max(0.0));
-            page.scroll = expose(page.scroll, top + pad - margin, h, height - 2.0 * margin)
-                .clamp(0.0, self.max_scroll);
+            let cap = ((height - h) * 0.5).max(0.0);
+            let top_margin = caret.map_or(pad_top, |(_, line)| line).min(cap);
+            let bottom_margin = caret.map_or(pad_bottom, |(_, line)| line).min(cap);
+            page.scroll = expose(
+                page.scroll,
+                top + pad_top - top_margin,
+                h,
+                height - top_margin - bottom_margin,
+            )
+            .clamp(0.0, self.max_scroll);
         }
     }
 
@@ -151,7 +160,7 @@ impl PageLayout {
         if scroll > 0.0
             && let Some(node) = best
         {
-            view.anchors.push((None, node.id, node.y));
+            view.anchors.push((None, node.id, node.item, node.y));
         }
     }
 
@@ -161,7 +170,7 @@ impl PageLayout {
             return;
         };
         let mut anchors = std::mem::take(&mut page.view.anchors);
-        for (owner, id, old) in anchors.drain(..) {
+        for (owner, id, item, old) in anchors.drain(..) {
             let Some((block, pos)) = self.position(tree, &id) else {
                 continue;
             };
@@ -192,6 +201,17 @@ impl PageLayout {
                 }
                 laid = content;
             }
+            if let Some(item) = item {
+                let row = laid.rows.get(usize::from(pos.row));
+                let Some(RowKind::Tree(_, rows)) = row.map(|row| &row.kind) else {
+                    continue;
+                };
+                // 这一项已不再显示时保持原来的滚动量。
+                let Some(top) = rows.top_of(&item) else {
+                    continue;
+                };
+                y += top;
+            }
             if let Some(key) = owner {
                 if let Some(max) = limit
                     && page.view.offset(&key, max, false) > 0.0
@@ -209,6 +229,8 @@ impl PageLayout {
 
 struct Candidate {
     id: Arc<str>,
+    /// 节点为树形列表时，最上面完整可见的一行所示的项。
+    item: Option<Arc<str>>,
     y: f32,
     focused: bool,
 }
@@ -234,9 +256,17 @@ impl Visible<'_> {
                 .and_then(|at| self.nodes.get(usize::from(at)))
                 .map(|pos| Candidate {
                     id: pos.id.clone(),
+                    item: None,
                     y: origin + pos.y,
                     focused: self.focus.is_some_and(|key| row.holds(key)),
                 });
+            if let RowKind::Tree(_, rows) = &row.kind
+                && let Some(node) = &mut candidate
+                && let Some((item, y)) = rows.first_below(top - origin - row.y)
+            {
+                node.item = Some(item);
+                node.y = origin + row.y + y;
+            }
             if let RowKind::Container {
                 key,
                 content,
@@ -265,6 +295,7 @@ impl Visible<'_> {
                         self.view.anchors.push((
                             Some(key.clone()),
                             inner.id.clone(),
+                            inner.item.clone(),
                             inner.y - start,
                         ));
                     }

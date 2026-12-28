@@ -102,6 +102,9 @@ impl App {
     /// 全屏；否则先退出全屏，完成后再隐藏（[`App::finish_hiding`]）。
     pub(in crate::app) fn hide_window(&mut self) {
         self.window.hidden = true;
+        // 隐藏后窗口可能随即移除，不再收到失去焦点的事件。
+        #[cfg(target_os = "macos")]
+        self.withdraw_selection();
         #[cfg(target_os = "macos")]
         if let Some(window) = (self.window.handle.as_ref()).filter(|w| w.fullscreen().is_some())
             && (self.link.shared.others() || self.link.traffic_lights.is_some())
@@ -724,6 +727,12 @@ impl App {
         self.frame.presented += 1;
 
         let loading = self.editor.active().is_some_and(|d| d.is_pending());
+        if self.frame.presented >= 2 && !loading && !self.frame.bench.silent() {
+            crate::telemetry::start(
+                self.config.telemetry_enabled,
+                self.store.state_path.as_deref(),
+            );
+        }
         let next = (self.frame.bench).on_present(self.frame.presented, elapsed, loading);
         match next {
             Next::Continue => {}
@@ -882,6 +891,8 @@ pub struct WindowState {
     /// 建窗口时按桌面的设置确定（Linux 上见 `crate::gnome`），设置变化时更新。
     pub(in crate::app) buttons: WindowControls,
     pub(crate) focused: bool,
+    /// 窗口失去过焦点，现场等待记录（见 `Winc::record_windows`）。
+    pub(crate) session_due: bool,
     /// 窗口是否已关闭（隐藏）而应用仍在运行。
     ///
     /// macOS 上关闭窗口不退出应用，点击程序坞中的图标时重新显示窗口。
@@ -944,6 +955,7 @@ impl Default for WindowState {
             controls: false,
             buttons: WindowControls::default(),
             focused: true,
+            session_due: false,
             hidden: false,
             settings_only: false,
             frame: None,

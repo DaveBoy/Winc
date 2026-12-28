@@ -44,6 +44,7 @@ pub(in crate::app) fn builtin_icon(name: &str) -> Option<Icon> {
         "code" => Icon::Code,
         "file" => Icon::File,
         "file-code" => Icon::FileCode,
+        "image" => Icon::Image,
         "document" => Icon::FileText,
         "folder" => Icon::Folder,
         "open" => Icon::FolderOpen,

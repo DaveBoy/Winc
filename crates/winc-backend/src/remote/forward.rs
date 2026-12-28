@@ -7,7 +7,7 @@
 //! 与句柄滞留，也不必另起 `ssh -N` 子进程）。
 
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
@@ -22,6 +22,13 @@ const LISTENING: Duration = Duration::from_secs(10);
 
 /// 服务进程的 `listening` 查询在各地址上都没有程序监听时的退出码。
 const NOT_LISTENING: i32 = 3;
+
+/// 接受本机连接失败之后再试之前等待的时间（100 毫秒）。
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
+/// 查看本机端口是否已被占用时，连接每个地址等待的最长时间（50 毫秒）：有程序监听时立即连上，
+/// Windows 上没有程序监听时要等满。
+const PROBE: Duration = Duration::from_millis(50);
 
 /// 单次从本机连接读取的缓冲区大小（64 KiB）。
 const READ_CHUNK: usize = 64 << 10;
@@ -123,8 +130,14 @@ fn forward(
     target: &Target,
     (host, port, wanted, origin): (&str, u16, Option<u16>, Origin),
 ) -> io::Result<u16> {
-    let conn = connection(target)?;
+    if !super::may_block() {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
     let _establishing = ESTABLISHING.lock().unwrap_or_else(PoisonError::into_inner);
+    let conn = connection(target)?;
+    if conn.link.closed() {
+        return Err(super::unavailable(super::Unavailable::Lost));
+    }
     let remote = (host.to_owned(), port);
     let replaced = {
         let mut forwards = lock();
@@ -153,8 +166,18 @@ fn forward(
         }),
     };
     let (local, listeners) = bind_listeners(wanted, port)?;
+    // 查询和绑定期间连接可能已被替换。按登记连接时的顺序加锁，核对后再发布转发。
+    let connections = super::CONNECTIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let current = connections.as_ref().and_then(|all| all.get(target));
+    if conn.link.closed() || !current.is_some_and(|now| Arc::ptr_eq(now, &conn)) {
+        return Err(super::unavailable(super::Unavailable::Lost));
+    }
+    let mut forwards = lock();
+    drop(connections);
     let (addrs, stopped, active) = spawn_listeners(listeners, &conn, &address, port);
-    lock().push(Forward {
+    forwards.push(Forward {
         target: target.clone(),
         remote,
         local,
@@ -290,10 +313,16 @@ fn accept_loop(
     stopped: Arc<AtomicBool>,
     active: ActiveTunnels,
 ) {
-    while let Ok((stream, _)) = listener.accept() {
+    loop {
+        let accepted = listener.accept();
         if stopped.load(Ordering::Acquire) {
             break;
         }
+        // 对端提前断开或描述符用尽时只有这一次失败，端口继续监听。稍等再试，避免连续失败时空转。
+        let Ok((stream, _)) = accepted else {
+            thread::sleep(ACCEPT_RETRY);
+            continue;
+        };
         let _ = stream.set_nodelay(true);
         let (conn, address, stopped, active) = (
             Arc::clone(&conn),
@@ -539,7 +568,14 @@ fn bind_listeners(wanted: Option<u16>, preferred: u16) -> io::Result<(u16, Vec<T
 }
 
 /// 同时在 IPv4 与（可用的）IPv6 回环地址上绑定同一端口；IPv6 该端口已被占用时返回 `AddrInUse`。
+///
+/// 有程序在全部地址上监听该端口时，绑定回环地址仍可成功，并会接走发往它的连接，因此先试着连接：
+/// 连得上就是已被占用。
 fn bind_pair(port: u16) -> io::Result<(u16, Vec<TcpListener>)> {
+    let used = |ip: IpAddr| TcpStream::connect_timeout(&(ip, port).into(), PROBE).is_ok();
+    if port != 0 && (used(Ipv4Addr::LOCALHOST.into()) || used(Ipv6Addr::LOCALHOST.into())) {
+        return Err(io::ErrorKind::AddrInUse.into());
+    }
     let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     let port = v4.local_addr()?.port();
     let mut listeners = vec![v4];

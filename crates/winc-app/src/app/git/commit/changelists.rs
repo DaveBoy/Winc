@@ -85,8 +85,7 @@ impl CommitState {
     /// 返回文件 `path` 在仓库 `root` 中所属的自定义列表编号；归属默认列表时返回 `None`。
     pub(crate) fn file_changelist(&self, root: &Path, path: &Path) -> Option<u32> {
         let changelists = self.changelists.get(root)?;
-        let rel = relative_path(root, path);
-        changelists.owner(&rel)
+        changelists.owner(path.strip_prefix(root).unwrap_or(path))
     }
 
     /// 文件 `entry` 在仓库 `root` 下是否属于组 `group`。
@@ -262,6 +261,25 @@ impl App {
                 state.changelists.remove(&key);
             }
         });
+    }
+
+    /// 仓库 `root` 中的文件回滚成功：整个回滚到 `HEAD` 的 `whole` 移出变更列表，勾选回到默认。
+    /// 只放弃了勾上的改动的 `partial` 留下的都是勾掉的改动，取消勾选。
+    pub(super) fn forget_rolled_back(
+        &mut self,
+        root: &Path,
+        whole: &[PathBuf],
+        partial: &[PathBuf],
+    ) {
+        if self.git.commit.prune_changelist_paths(root, whole) {
+            self.persist_changelists(root);
+        }
+        if self.git.root.as_deref() == Some(root) {
+            self.git.commit.picks.forget(whole);
+            for path in partial {
+                self.git.commit.picks.set(path, false);
+            }
+        }
     }
 
     /// 打开新建变更列表的输入条；`move_paths` 非空时创建后立即将这些文件移入新列表。

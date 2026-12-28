@@ -14,6 +14,9 @@ impl App {
         // 按住修饰键点击不算单按修饰键。
         self.input.taps = Default::default();
         self.dismiss_tooltip();
+        if self.pointer.drag == Drag::PageCanvas && self.canvas_press(button, 1) {
+            return;
+        }
         // 上一次按下没有收到松开：不再等它。
         self.pointer.deferred_press = None;
         if self.plugins.is_some() {
@@ -23,6 +26,9 @@ impl App {
         if button == MouseButton::Left
             && let Some(press) = self.deferred_target(self.pointer.mouse)
         {
+            if let Some(row) = &press.row {
+                self.press_tree_row(row);
+            }
             self.pointer.deferred_press = Some(press);
             return;
         }
@@ -38,6 +44,7 @@ impl App {
         if self.settings.open
             || self.overlays.has_dialog()
             || self.overlays.picker.open
+            || self.search_dialog.open
             || self.popup().is_some()
             || self.lsp_renaming()
             || self.pointer.modifiers.control_key() && cfg!(target_os = "macos")
@@ -45,11 +52,13 @@ impl App {
             return None;
         }
         let target = self.target_at(at.0, at.1);
+        let mut row = None;
         let page = if let Target::PluginPage(index) = target {
             if self.page_press_immediate(index) {
                 return None;
             }
-            Some(self.page_hit_at(index, at)?)
+            row = self.page_tree_row(index, at);
+            Some(self.page_hit_at(index, at)?.1)
         } else if let Target::BarButton(id) = target {
             if !Self::bar_button_waits(id) {
                 return None;
@@ -74,7 +83,12 @@ impl App {
         } else {
             return None;
         };
-        Some(DeferredPress { at, target, page })
+        Some(DeferredPress {
+            at,
+            target,
+            page,
+            row,
+        })
     }
 
     /// 左键松开：按下时留待松开的按钮，鼠标仍在同一个按钮上才执行。
@@ -85,24 +99,31 @@ impl App {
         };
         let same = |at| {
             self.deferred_target(at).is_some_and(|now| {
-                if press.page.is_some() {
-                    now.page == press.page
+                if press.row.is_some() {
+                    // 按下时已选中并告知插件，插件可能随即重绘页面，只核对是否仍为同一项。
+                    now.row == press.row
+                } else if let Some(page) = &press.page {
+                    now.page.is_some_and(|now| now.same_control(page))
                 } else {
                     now.target == press.target
                 }
             })
         };
-        if same(press.at) && same(self.pointer.mouse) {
+        // 按住期间页面更新可能移动控件，只核对松开处是否仍为按下的控件。
+        let moved = press.page.is_some() && press.row.is_none();
+        if (moved || same(press.at)) && same(self.pointer.mouse) {
             self.mouse_pressed(MouseButton::Left);
             self.settle_tree();
         }
     }
 
-    /// 这次按下落在 `target` 上，是否在快速打开、名字输入框以外，需要先把它们收尾。
+    /// 收尾落在快速打开、在文件中查找的浮动对话框或名字输入框以外的按下：快速打开与浮动查找
+    /// 对话框关闭，名字照输入的提交。
     ///
-    /// 快速打开和名字输入框自己的部件、先于它们处理的提示与按钮不算在外。
-    fn settles_outside_press(&self, target: &Target) -> bool {
-        let first = matches!(
+    /// 各浮层自己的部件、先于它们处理的提示与按钮不算在外。名字在远端主机上于后台提交，
+    /// 完成时按 [`App::name_input_holds_focus`] 决定是否改动焦点。
+    pub(super) fn settle_outside_press(&mut self, target: &Target) {
+        let overlay = matches!(
             target,
             Target::Blocked
                 | Target::Notice(_)
@@ -116,49 +137,46 @@ impl App {
                 | Target::Change(_)
                 | Target::Merge(_)
                 | Target::Conflict(_)
-                | Target::None
         );
-        let picker = matches!(
-            target,
-            Target::Picker
-                | Target::Scrollbar(
-                    Scrollbar::Picker | Scrollbar::SearchResults | Scrollbar::SearchPreview,
-                    _,
-                )
-                | Target::SearchDialog(_)
-                | Target::SearchDock(_)
-        );
-        if first || picker {
-            return false;
-        }
-        if self.overlays.picker.open {
-            return true;
-        }
-        let name = matches!(
-            target,
-            Target::Scrollbar(
-                Scrollbar::Panel
-                    | Scrollbar::Commit
-                    | Scrollbar::Outline
-                    | Scrollbar::CommitHistory
-                    | Scrollbar::GitPanel
-                    | Scrollbar::LogBranches,
-                _
-            ) | Target::Panel(_)
-                | Target::Prompt
-        );
-        self.panels.name_input.is_some() && !name
-    }
-
-    /// 收尾 [`Self::settles_outside_press`] 所说的输入：快速打开关闭，名字照输入的提交。
-    ///
-    /// 名字在远端主机上于后台提交，完成时按 [`App::name_input_holds_focus`] 决定是否改动焦点。
-    fn settle_outside_press(&mut self) {
-        if self.overlays.picker.open {
-            self.close_picker();
+        if overlay {
             return;
         }
-        self.finish_name_input();
+        let in_search_dialog = matches!(
+            target,
+            Target::SearchDialog(_)
+                | Target::Scrollbar(Scrollbar::SearchResults | Scrollbar::SearchPreview, _)
+        );
+        let keeps_picker = in_search_dialog
+            || matches!(
+                target,
+                Target::None
+                    | Target::Picker
+                    | Target::Scrollbar(Scrollbar::Picker, _)
+                    | Target::SearchDock(_)
+            );
+        if self.overlays.picker.open && !keeps_picker {
+            self.close_picker();
+        }
+        if self.search_dialog.open && !in_search_dialog {
+            self.close_search_dialog();
+        }
+        let keeps_name = keeps_picker
+            || matches!(
+                target,
+                Target::Scrollbar(
+                    Scrollbar::Panel
+                        | Scrollbar::Commit
+                        | Scrollbar::Outline
+                        | Scrollbar::CommitHistory
+                        | Scrollbar::GitPanel
+                        | Scrollbar::LogBranches,
+                    _,
+                ) | Target::Panel(_)
+                    | Target::Prompt
+            );
+        if self.panels.name_input.is_some() && !keeps_name {
+            self.finish_name_input();
+        }
     }
 
     /// [`Self::on_mouse_down`] 中按下本身的处理。
@@ -269,6 +287,10 @@ impl App {
             return;
         }
 
+        if self.click_branch_suggestions(x, y, button == MouseButton::Left && !control_click) {
+            return;
+        }
+
         // 中键和侧面的两个键可以绑定命令（侧键默认是后退、前进）。全局的绑定先于下面切换窗格和
         // 终端执行，不移动光标，也不改变焦点。
         if self.global_mouse_shortcut(button, x, y) {
@@ -279,6 +301,9 @@ impl App {
         // 整个标签（如跨文件跳到上一处、下一处更改），同按键。侧键没有别的用途，其余交给那一段，
         // 按差异标签处理。
         if self.combined_takes_pointer(x, y) {
+            if self.search_dialog.open && matches!(button, MouseButton::Left | MouseButton::Right) {
+                self.close_search_dialog();
+            }
             if self.combined_active()
                 && (self.mouse_shortcut(button, x, y)
                     || matches!(button, MouseButton::Back | MouseButton::Forward))
@@ -348,6 +373,11 @@ impl App {
                     return;
                 }
             }
+        }
+
+        // 画布接收左键、中键和右键，不显示右键菜单。
+        if self.press_canvas(button) {
+            return;
         }
 
         // 对话框、设置和浮动面板遮住的内容不响应中键。
@@ -455,6 +485,9 @@ impl App {
             if self.on_diagram_view(x, y) {
                 return;
             }
+            if self.search_dialog.open && !on_panel {
+                self.close_search_dialog();
+            }
             if !under_panel && !self.overlay_covers(x, y) && self.right_click_table_header(x, y) {
                 return;
             }
@@ -534,9 +567,8 @@ impl App {
         {
             self.page_interaction(Some(doc));
             if !matches!(target, Target::Scrollbar(..)) {
-                if self.overlays.picker.open || self.panels.name_input.is_some() {
-                    self.settle_outside_press();
-                }
+                // 插件页空白区域的点击落成 `Target::None`，但属于页面内有效点击，应正常收尾浮层。
+                self.settle_outside_press(&Target::Editor);
                 if self.press_page_text(doc) {
                     self.report_page_focus();
                     return;
@@ -554,10 +586,8 @@ impl App {
                 return;
             }
         }
-        // 点在快速打开、名字输入框以外：先收尾，再按点到的部件处理这次按下。
-        if self.settles_outside_press(&target) {
-            self.settle_outside_press();
-        }
+        // 点在快速打开、在文件中查找的浮动对话框、名字输入框以外：先收尾，再按点到的部件处理。
+        self.settle_outside_press(&target);
         let keeps_preview = matches!(
             target,
             Target::MarkdownText(_)
@@ -670,6 +700,15 @@ impl App {
             Target::Preview(mode) => self.choose_preview_mode(mode),
             Target::BarButton(id) => self.click_bar_button(id),
             Target::MarkdownLink(link) => self.open_markdown_link(link),
+            Target::MarkdownToc(crate::app::preview::markdown::TocTarget::Divider)
+                if self.click_count(x, y) == 2 =>
+            {
+                self.reset_markdown_toc_width();
+            }
+            Target::MarkdownToc(crate::app::preview::markdown::TocTarget::Divider) => {
+                let size = self.preview.markdown.toc_list.card.w;
+                self.pointer.drag = Drag::MarkdownTocDivider { start: x, size };
+            }
             Target::MarkdownToc(target) => self.press_toc(target),
             Target::MarkdownText(_) => self.click_markdown(x, y),
             Target::MarkdownHandle(element) => self.press_markdown_handle(element, x, y),
@@ -694,16 +733,20 @@ impl App {
             }
             Target::Tab(index, false) => {
                 // 两次按下之间标签栏可能滚动、窗格可能展开，同一位置已是另一个标签：只有两次都按在
-                // 同一个标签上才算双击。设置为双击关闭时关闭该标签；否则双击预览标签使其成为普通
-                // 标签，拆分时双击其他标签，松开时切换是否展开前台窗格（见 `App::finish_press`）。
-                // 按着修饰键的双击用于多选，既不关闭标签，也不切换展开。
-                let id = self.editor.documents.get(index).map(|d| d.id);
+                // 同一个标签上才算双击。设置为双击关闭时关闭该标签，否则双击终端标签在松开时
+                // 重命名，双击预览标签使其成为普通标签，拆分时双击其他标签，松开时切换是否展开前台
+                // 窗格（见 `App::finish_press`）。按着修饰键的双击用于多选，不关闭、不重命名标签，
+                // 也不切换展开。
+                let doc = self.editor.documents.get(index);
+                let id = doc.map(|d| d.id);
+                let terminal = doc.is_some_and(|d| d.terminal);
                 let double = self.click_count(x, y) == 2 && id.is_some() && pressed_tab == id;
                 if double && self.close_tab_on_double_click() && self.pointer.modifiers.is_empty() {
                     self.close_tab(index);
                 } else {
                     let preview = self.preview_index() == Some(index);
                     let was_active = self.editor.active == Some(index);
+                    let rename_terminal = double && terminal && self.pointer.modifiers.is_empty();
                     let can_rename = !double
                         && self.config.rename_on_tab_click != Some(false)
                         && !preview
@@ -715,7 +758,11 @@ impl App {
                             .documents
                             .get(index)
                             .is_some_and(App::can_rename_tab);
-                    self.tabs.rename_pending = can_rename.then_some(id).flatten();
+                    self.tabs.rename_pending = if rename_terminal || can_rename {
+                        id
+                    } else {
+                        None
+                    };
                     self.pointer.pressed_tab = id;
                     self.press_tab(index, (x, y));
                     if self.plugins.is_some() && self.editor.active == Some(index) {
@@ -724,6 +771,7 @@ impl App {
                     if double && preview {
                         self.keep_tab(index);
                     } else if double
+                        && !terminal
                         && self.editor.panes.is_split()
                         && self.pointer.modifiers.is_empty()
                     {
@@ -932,14 +980,27 @@ impl App {
                         | HeaderHit::AuxClose(_)
                         | HeaderHit::OutlineFold
                         | HeaderHit::SearchDialog
-                        | HeaderHit::Position
+                        | HeaderHit::More
                         | HeaderHit::Maximize
                         | HeaderHit::Hide
                 );
-                if matches!(hit, HeaderHit::Tab(_) | HeaderHit::New)
-                    && self.aux_tab_group(self.terminal.group_at)
+                if matches!(
+                    hit,
+                    HeaderHit::Tab(_)
+                        | HeaderHit::New
+                        | HeaderHit::TerminalTab
+                        | HeaderHit::TerminalPicker
+                ) && self.aux_tab_group(self.terminal.group_at)
                 {
+                    let aux_shown = self.aux_tab_shown_in_group(self.terminal.group_at);
                     self.hide_aux_tab(self.terminal.group_dock(self.terminal.group_at));
+                    // 窄栏竖向模式下正处于辅助页时，点击下拉胶囊先切回终端，再点一次才展开列表。
+                    if hit == HeaderHit::TerminalPicker && aux_shown {
+                        self.set_focus(Focus::Terminal);
+                        self.relayout();
+                        self.request_redraw();
+                        return;
+                    }
                 }
                 if terminal_focus {
                     self.set_focus(Focus::Terminal);
@@ -959,6 +1020,12 @@ impl App {
                     HeaderHit::AuxClose(tab) => self.close_aux_tab(tab),
                     HeaderHit::OutlineFold => self.fold_all_outline(),
                     HeaderHit::SearchDialog => self.open_search_dialog_with(None),
+                    HeaderHit::TerminalTab => {
+                        self.ensure_open_terminal_tab();
+                        self.relayout();
+                        self.request_redraw();
+                    }
+                    HeaderHit::TerminalPicker => self.open_terminal_picker_menu(),
                     // 双击标签重命名。
                     HeaderHit::Tab(i) if self.click_count(x, y) == 2 => {
                         self.activate_terminal_tab(i);
@@ -977,15 +1044,8 @@ impl App {
                     HeaderHit::Pane(i, at) => self.select_terminal_pane(i, at),
                     HeaderHit::ClosePane(i, at) => self.close_terminal_pane_at(i, at),
                     HeaderHit::New => self.new_terminal_tab(),
-                    HeaderHit::ShellMenu => self.open_terminal_shell_menu(),
                     HeaderHit::Restart => self.request_terminal_restart(),
-                    HeaderHit::Position if self.aux_tab_shown_in_group(self.terminal.group_at) => {
-                        let dock = self.terminal.group_dock(self.terminal.group_at);
-                        if let Some(tab) = self.shown_aux_tab_in(dock) {
-                            self.move_aux_tab(tab, !self.aux_tab_right(tab));
-                        }
-                    }
-                    HeaderHit::Position => self.toggle_terminal_position(),
+                    HeaderHit::More => self.open_terminal_more_menu(),
                     HeaderHit::Maximize => {
                         let dock = self.terminal.group_dock(self.terminal.group_at);
                         self.toggle_terminal_maximized_dock(dock);
@@ -999,7 +1059,6 @@ impl App {
                         self.toggle_search_panel_minimized()
                     }
                     HeaderHit::Hide => self.collapse_terminal_dock(),
-                    HeaderHit::Editor => self.move_terminal_to_editor(),
                     HeaderHit::Panel => self.move_terminal_to_panel(),
                     HeaderHit::Run(_) | HeaderHit::Find(_) => {}
                 }

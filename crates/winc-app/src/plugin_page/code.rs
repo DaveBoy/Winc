@@ -39,7 +39,7 @@ pub(crate) struct CodeLines {
     text_bytes: usize,
 }
 impl CodeLines {
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.starts.len()
     }
     pub(super) fn bytes(&self) -> usize {

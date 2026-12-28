@@ -10,6 +10,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use crate::transport::{self, Control, Exit, Launch, Process, Setup, Spawned};
 use crate::{SyncKind, json};
 
+use super::files::FileWatch;
 use super::*;
 
 /// 全文同步合并相邻改动的等待时间（120 毫秒）。
@@ -46,12 +47,12 @@ pub(super) fn process(
         uri,
         options,
         settings: _,
-        watch: watching,
+        remote,
         process_id,
         initialize_timeout: _,
     } = setup;
     let folder = folder(&root, &uri);
-    let initialize = initialize(&uri, &folder, options.as_deref(), watching, process_id);
+    let initialize = initialize(&uri, &folder, options.as_deref(), process_id);
     if lock(&shared.state).stopping {
         return Ok(());
     }
@@ -86,8 +87,14 @@ pub(super) fn process(
     let reader = std::thread::Builder::new()
         .name("winc-lsp-reader".into())
         .spawn(move || {
-            let watch = watching.then_some(root.as_path());
-            let result = reader::run(stdout, &read_send, &read_shared, watch, &folder);
+            let files = FileWatch::new(
+                root,
+                &uri,
+                remote,
+                read_send.clone(),
+                Arc::clone(&read_shared),
+            );
+            let result = reader::run(stdout, &read_send, &read_shared, files, &folder);
             let _ = read_send.send(Input::Closed(result));
         })?;
     let stderr_shared = Arc::clone(shared);
@@ -335,6 +342,15 @@ pub(super) fn run(
         };
 
         out.clear();
+        // 服务器收到工作区编辑的应答后即认为各文档已含该编辑，重命名、命令等请求的结果也涉及
+        // 其他文档，因此先发出全部待同步的全文。
+        let mut flush_all = || -> io::Result<()> {
+            for (uri, change) in full.drain() {
+                write_full(&mut output, &mut out, &uri, change)?;
+            }
+            out.clear();
+            Ok(())
+        };
         match input {
             Input::Closed(result) => {
                 if let Err(error) = result {
@@ -407,12 +423,7 @@ pub(super) fn run(
             Input::Watched(message) if !stopping && caps.is_some() => out = message,
             Input::Configure if !stopping && caps.is_some() => configuration(&mut out, shared),
             Input::EditReply(id, result) if !exit_sent => {
-                // 服务器收到应答后即认为文档已含该编辑。编辑可能涉及多个文档，
-                // 因此先发出全部待同步的全文。
-                for (uri, change) in full.drain() {
-                    write_full(&mut output, &mut out, &uri, change)?;
-                }
-                out.clear();
+                flush_all()?;
                 interactive::edit_reply(&mut out, id, result);
             }
             Input::Cancel(id) if !stopping => {
@@ -431,10 +442,7 @@ pub(super) fn run(
                     pending.sent = true;
                     let uri = pending.uri.clone();
                     drop(state);
-                    if let Some(change) = full.remove(&uri) {
-                        write_full(&mut output, &mut out, &uri, change)?;
-                        out.clear();
-                    }
+                    flush_all()?;
                     encode_request(&mut out, id, &uri, request);
                 } else if let Some(pending) = state.pending.remove(&id) {
                     let empty = state.pending.is_empty();
@@ -720,13 +728,11 @@ fn folder(root: &Path, uri: &str) -> String {
 }
 
 /// 构造初始化请求，声明客户端支持的位置编码、工作区请求和文档功能。`options` 是服务器的初始化
-/// 选项的 JSON 原文，`watch` 为是否由客户端监视文件，`process_id` 为告知服务器的客户端进程号，
-/// 为 `None` 时写为 `null`。
+/// 选项的 JSON 原文，`process_id` 为告知服务器的客户端进程号，为 `None` 时写为 `null`。
 pub(super) fn initialize(
     uri: &str,
     folder: &str,
     options: Option<&str>,
-    watch: bool,
     process_id: Option<u32>,
 ) -> String {
     let mut out =
@@ -746,11 +752,7 @@ pub(super) fn initialize(
     out.push_str(concat!(
         r#","capabilities":{"general":{"positionEncodings":["utf-32","utf-16"]},"#,
         r#""workspace":{"workspaceFolders":true,"configuration":true,"applyEdit":true,"workspaceEdit":{"documentChanges":true},"#,
-        r#""didChangeWatchedFiles":{"dynamicRegistration":"#,
-    ));
-    out.push_str(if watch { "true" } else { "false" });
-    out.push_str(concat!(
-        r#","relativePatternSupport":true},"#,
+        r#""didChangeWatchedFiles":{"dynamicRegistration":true,"relativePatternSupport":true},"#,
         r#""semanticTokens":{"refreshSupport":true},"inlayHint":{"refreshSupport":true},"diagnostics":{"refreshSupport":true}},"#,
         r#""window":{"workDoneProgress":true,"showDocument":{"support":true}},"#,
         r#""textDocument":{"publishDiagnostics":{"versionSupport":true,"tagSupport":{"valueSet":[1,2]},"dataSupport":true},"#,

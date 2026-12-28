@@ -1,6 +1,7 @@
 //! 各区域的点击：全局搜索面板、设置浮层、快速打开、输入框、文件树、编辑区。
 
 use super::*;
+use crate::app::diff::SelectUnit;
 use crate::app::editor::definition::PlacesKind;
 use winc_layout::PanelButton;
 
@@ -157,7 +158,9 @@ impl App {
         let editing = self.settings.editing.as_ref().map(|(s, _)| *s);
         let icon = match part {
             Some(SettingsPart::Field(s))
-                if s.control() == SettingControl::Font || editing == Some(s) =>
+                if s.control() == SettingControl::Font
+                    || s.is_font_weight()
+                    || editing == Some(s) =>
             {
                 CursorIcon::Text
             }
@@ -460,9 +463,10 @@ impl App {
             // 分组标题点击没有反应。
             if self.picker_row_selectable(index) {
                 self.overlays.picker.selected = index;
-                // 位置浮窗中单击一项在旁边窗格打开，跳转历史仍回到原来的窗格。
+                // 位置浮窗中单击一项按设置在旁边窗格打开，跳转历史仍回到原来的窗格。
+                let beside = self.config.open_places_beside != Some(false);
                 if let Some(places) = self.overlays.picker.places_mut() {
-                    places.beside |= places.kind != PlacesKind::JumpHistory;
+                    places.beside |= beside && places.kind != PlacesKind::JumpHistory;
                 }
                 self.picker_accept();
             }
@@ -639,10 +643,18 @@ impl App {
                             && hit.tab.contains(x, y)
                     })
             } else {
+                use crate::app::terminal::HeaderHit;
                 self.hits.terminal.iter().any(|(rect, hit)| {
-                    matches!(hit, crate::app::terminal::HeaderHit::Tab(index)
-                        if rect.contains(x, y)
-                            && self.terminal.tabs.get(*index).is_some_and(|tab| tab.id == *id))
+                    rect.contains(x, y)
+                        && match *hit {
+                            HeaderHit::Tab(index) => {
+                                self.terminal.tabs.get(index).is_some_and(|t| t.id == *id)
+                            }
+                            HeaderHit::TerminalPicker => {
+                                self.terminal.tab().is_some_and(|t| t.id == *id)
+                            }
+                            _ => false,
+                        }
                 })
             };
             (Focus::TerminalRename, shown, field)
@@ -852,18 +864,23 @@ impl App {
                 self.start_column_select(x, y);
                 return;
             }
+            if count > 1 {
+                self.add_selection_at(pos, SelectUnit::of(count));
+                return;
+            }
             // 添加光标可能滚动视图，按下处的行列在此之前换算。
             let columns = Self::alt_drag_selects_columns()
                 .then(|| self.line_at_units(x.max(l.text.x), y))
                 .flatten();
-            if count == 1 {
-                let before = self.editor.active().map(|d| d.selections().0.len());
-                self.toggle_cursor(pos);
-                // 点在已有的光标上是移除，不继续拖动。
-                let added = self.editor.active().map(|d| d.selections().0.len()) > before;
-                if added && columns.is_none() {
-                    self.start_text_drag(Drag::AddSelect { origin: pos });
-                }
+            let before = self.editor.active().map(|d| d.selections().0.len());
+            self.toggle_cursor(pos);
+            // 点在已有的光标上是移除，不继续拖动。
+            let added = self.editor.active().map(|d| d.selections().0.len()) > before;
+            if added && columns.is_none() {
+                self.start_text_drag(Drag::AddSelect {
+                    unit: SelectUnit::Char,
+                    origin: (pos, pos),
+                });
             }
             if let Some(anchor) = columns {
                 self.start_text_drag(Drag::ColumnClick {

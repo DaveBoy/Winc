@@ -39,7 +39,7 @@ pub enum NoticeAction {
     },
     /// 启用提示中列出的服务器。
     EnableLsp(crate::app::lsp::ServerKey),
-    /// 在目标主机的终端中安装内置语言服务器。
+    /// 在目标主机的终端中安装语言服务器。
     InstallLsp {
         install: Box<crate::app::lsp::Install>,
         label: String,
@@ -57,6 +57,10 @@ pub enum NoticeAction {
     GitOutput,
     /// 「信任此仓库…」：操作因这个仓库的配置不可信而被拒绝，再次询问是否信任。
     TrustGitRepository(PathBuf),
+    /// 「建立索引」：为本地大型仓库运行 `git commit-graph write` 以加速日志加载。
+    WriteCommitGraph(PathBuf),
+    /// 「取消」：取消正在后台进行的 Git `commit-graph` 索引建立。
+    CancelCommitGraph,
     /// 「重新连接」：重新连接远端主机并回到其上的目录。
     Reconnect(PathBuf),
     /// 查看连接失败时收到的诊断。
@@ -97,6 +101,8 @@ pub enum NoticeAction {
     RevertAnnotations(DocumentId, u64, u64),
     /// 「打开设置」：打开插件设置页并定位到该设置，参数为插件标识和设置的键。
     ShowPluginSetting(Box<(String, String)>),
+    /// 「安装」：安装提供语言服务器或调试适配器的官方插件，参数为插件标识。
+    InstallLanguagePlugin(&'static str),
     /// 「安装」：运行插件为需要的程序给出的安装命令，参数为命令的完整标识和 `https://` 页面。
     /// 有页面时第二个按钮在浏览器中打开它。
     InstallRequired {
@@ -122,7 +128,12 @@ pub enum NoticeKind {
 impl NoticeAction {
     /// 是否这条提示说明的事情正在进行：提示条上显示转动的图标，而不是提醒图标。
     pub fn in_progress(&self) -> bool {
-        matches!(self, NoticeAction::CancelConnect | NoticeAction::CancelCopy)
+        matches!(
+            self,
+            NoticeAction::CancelConnect
+                | NoticeAction::CancelCopy
+                | NoticeAction::CancelCommitGraph
+        )
     }
 
     /// 第二个按钮的文字，没有此按钮时返回空值。
@@ -148,7 +159,9 @@ impl NoticeAction {
                 t!("workspace-notice-show-output")
             }
             NoticeAction::ShowSkippedKeymap(_) => t!("settings-keys-view-skipped"),
-            NoticeAction::InstallRequired { .. } => t!("settings-plugin-required-install"),
+            NoticeAction::InstallRequired { .. } | NoticeAction::InstallLanguagePlugin(_) => {
+                t!("settings-plugin-required-install")
+            }
             NoticeAction::Install { .. } | NoticeAction::OpenUrl(_) => {
                 t!("workspace-notice-install")
             }
@@ -161,14 +174,15 @@ impl NoticeAction {
             NoticeAction::Reconnect(_) => t!("workspace-notice-reconnect"),
             NoticeAction::ConnectionError(_) => t!("common-dialog-error-details"),
             NoticeAction::ImportRemoteServer(_) => t!("workspace-remote-import-action"),
-            NoticeAction::CancelConnect | NoticeAction::CancelCopy => {
-                t!("workspace-notice-cancel")
-            }
+            NoticeAction::CancelConnect
+            | NoticeAction::CancelCopy
+            | NoticeAction::CancelCommitGraph => t!("workspace-notice-cancel"),
             NoticeAction::ReleaseNotes(_) => t!("workspace-notice-release-notes"),
             NoticeAction::Reveal(_) => crate::system::reveal_label(),
             NoticeAction::SaveAsAdmin(_) => t!("workspace-save-admin"),
             NoticeAction::OpenProject(_) => t!("workspace-notice-open-project"),
             NoticeAction::TrustGitRepository(_) => t!("workspace-notice-trust-repository"),
+            NoticeAction::WriteCommitGraph(_) => t!("git-commit-graph-build"),
             NoticeAction::NewTerminal => t!("cmd-new-terminal"),
             NoticeAction::GrantPluginPermissions(_) | NoticeAction::AllowProjectPlugin(_) => {
                 t!("settings-plugin-allow")
@@ -238,11 +252,8 @@ impl App {
         if let Some(message) = &self.status.message {
             return Some(Cow::Borrowed(message));
         }
-        let format = self.format_in_progress().map(|task| match task {
-            winc_editor::format::Task::Format => t!("workspace-status-formatting"),
-            winc_editor::format::Task::Fix => t!("workspace-status-fixing"),
-        });
-        let busy = format.or_else(|| self.http_busy().then(|| t!("editor-http-sending")));
+        let busy = (self.format_in_progress())
+            .or_else(|| self.http_busy().then(|| t!("editor-http-sending")));
         busy.map(Cow::Borrowed)
     }
 
@@ -499,6 +510,8 @@ impl App {
             }
             NoticeAction::GitOutput => self.show_git_output(),
             NoticeAction::TrustGitRepository(root) => self.review_git_trust(&root),
+            NoticeAction::WriteCommitGraph(root) => self.build_git_commit_graph(root),
+            NoticeAction::CancelCommitGraph => self.cancel_git_commit_graph(),
             NoticeAction::Reconnect(folder) => {
                 self.reopen_remote(&folder);
             }
@@ -516,6 +529,7 @@ impl App {
             NoticeAction::OpenProject(file) => self.open_project_file(&file),
             NoticeAction::VimKey(c) => self.show_setting(Setting::VimKey(c)),
             NoticeAction::ShowSetting(setting) => self.show_setting(setting),
+            NoticeAction::InstallLanguagePlugin(id) => self.install_language_plugin(id, false),
             NoticeAction::NewTerminal => self.new_terminal_tab(),
             NoticeAction::AllowProjectPlugin(prompt) => self.accept_project_plugin_prompt(prompt),
             NoticeAction::GrantPluginPermissions(grant) => self.grant_plugin_permissions(grant),

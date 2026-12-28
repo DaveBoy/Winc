@@ -1,10 +1,9 @@
 //! 保存：把内容原子地写入文件，全部步骤在文件所在的机器上执行。
 //!
 //! 先写同目录下的临时文件，落盘后恢复原文件的权限和属组，再改名替换目标文件；断电或进程中止后
-//! 磁盘上是完整的旧文件或新文件。改名替换不可行、会改变文件属性或会移动桌面图标时退回原地写入，
-//! 见 [`save`]。
+//! 磁盘上是完整的旧文件或新文件。改名替换会移动桌面图标时退回原地写入，见 [`save`]。
 //!
-//! 系统拒绝改名、目录所在的文件系统只读，或 Windows 上改名会丢失硬链接或单独设置的权限时，用
+//! 系统拒绝改名、目录中不能新建文件，或改名会丢失硬链接、属主或 Windows 上单独设置的权限时，用
 //! 已落盘的临时文件覆盖目标的内容。覆盖中途失败时临时文件留在磁盘上，其中有完整的新内容。
 
 #[cfg(test)]
@@ -18,7 +17,7 @@ use std::path::{Path, PathBuf};
 use super::Metadata;
 use crate::local::{
     create_temporary, is_desktop, is_held_open, is_sharing_violation, remove_held,
-    replace_file_within, restore_permissions, sync_dir, sync_file,
+    replace_file_within, restore_permissions, sync_dir, sync_file, truncate_for_overwrite,
 };
 use crate::{locate, remote};
 
@@ -35,8 +34,8 @@ pub type BeforeReplace<'a> = &'a dyn Fn(&Path, &Path) -> io::Result<()>;
 pub struct SaveOptions<'a> {
     /// 是否先写入 UTF-8 的字节序标记。
     pub bom: bool,
-    /// 是否全部内容都在内存中：为真时，改名替换不可行或会改变文件属性的情况改为原地写入；
-    /// 为假时内容引用着目标文件本身（大文件的片段），无法原地写入，这些情况返回错误。
+    /// 是否全部内容都在内存中。为真时，改名替换不可行或会改变文件属性的情况改为覆盖原文件的
+    /// 内容。为假时内容引用着目标文件本身（大文件的片段），无法覆盖，这些情况返回错误。
     pub in_memory: bool,
     /// 在本机 Unix 上用私有权限原子替换，不继承原权限或改用原地写入。
     pub private: bool,
@@ -44,7 +43,7 @@ pub struct SaveOptions<'a> {
     pub prefer_in_place: bool,
     /// 替换已有文件之前调用，用于把目标文件的属性复制到临时文件；返回错误时放弃保存。
     pub before_replace: Option<BeforeReplace<'a>>,
-    /// 本机保存要求的磁盘版本。引用的值为空时只可新建文件。指定版本时禁止原地写入。
+    /// 保存要求的磁盘版本。引用的值为空时只可新建文件。本机指定版本时禁止原地写入。
     pub expected: Option<&'a Option<Metadata>>,
 }
 
@@ -95,8 +94,9 @@ impl From<io::Error> for SaveError {
 /// 新文件使用默认权限。写入失败时删除临时文件，目标文件不变。Windows 桌面上的已有文件在内容
 /// 全部在内存中时原地写入，图标保持原位。
 ///
-/// 内容全部在内存中，而系统拒绝替换已有文件，或 Windows 上替换会丢失硬链接或单独设置的权限时，
-/// 用临时文件覆盖它的内容。此时开始覆盖后的失败会留下临时文件，错误的说明中带有它的路径。
+/// 内容全部在内存中，而系统拒绝替换已有文件、目录中不能新建文件，或替换会丢失硬链接、属主或
+/// Windows 上单独设置的权限时，用临时文件覆盖它的内容。此时开始覆盖后的失败会留下临时文件，错误
+/// 的说明中带有它的路径。
 ///
 /// # Errors
 ///
@@ -122,9 +122,6 @@ pub fn save_resolved(
     let private = cfg!(unix) && options.private;
     // 远端由服务进程保存；本机专用的私有保存不能降级成普通远端保存。
     if let Some(at) = locate(path) {
-        if options.expected.is_some() {
-            return Err(io::Error::from(io::ErrorKind::Unsupported).into());
-        }
         if private {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -133,24 +130,26 @@ pub fn save_resolved(
             .into());
         }
         let connection = remote::connection(&at.target)?;
-        let (metadata, resolved) =
-            connection.save(&at.path, options.bom, options.in_memory, write)?;
+        let (metadata, resolved) = connection.save(&at.path, options, write)?;
         let real = resolved.as_deref().unwrap_or(&at.path);
         return Ok((metadata, Some(crate::virtual_path(&at.target, real))));
     }
-    // 符号链接写入其指向的文件，不替换链接本身。调用方已把能解析的路径换成了真实路径；到这里
-    // 仍是符号链接的，指向的文件尚不存在，在它指向的位置新建。
-    let linked = link_target(path);
-    let path = linked.as_deref().unwrap_or(path);
-    save_local(path, options, write).map(|metadata| (metadata, None))
+    // 本机受版本约束的内容尚未写出，不能先截断目标。远端收齐内容后才调用本机保存。
+    let mut local = *options;
+    local.in_memory &= local.expected.is_none();
+    save_local(path, &local, write).map(|metadata| (metadata, None))
 }
 
 /// 保存到已解析的本机路径。
-pub(super) fn save_local(
+pub(crate) fn save_local(
     path: &Path,
     options: &SaveOptions<'_>,
     write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
 ) -> Result<Metadata, SaveError> {
+    // 符号链接写入其指向的文件，不替换链接本身。调用方已把能解析的路径换成了真实路径。到这里
+    // 仍是符号链接的，指向的文件尚不存在，在它指向的位置新建。
+    let linked = link_target(path);
+    let path = linked.as_deref().unwrap_or(path);
     save_local_with(path, options, write, |tmp, dest| {
         if options.expected == Some(&None) {
             return crate::local::publish_new_file(tmp, dest);
@@ -168,7 +167,7 @@ pub(super) fn save_local(
 /// 选项是否允许直接改写已有文件的内容。这样会先截断文件，无法在发布前再次核对版本，也不能换成
 /// 私有权限。
 fn can_overwrite(options: &SaveOptions<'_>) -> bool {
-    options.in_memory && options.expected.is_none() && !(cfg!(unix) && options.private)
+    options.in_memory && options.expected != Some(&None) && !(cfg!(unix) && options.private)
 }
 
 /// 保存到已解析的本机路径，由调用方决定如何发布写好的临时文件。
@@ -185,7 +184,9 @@ fn save_local_with(
     write_local(path, options, false, write, |tmp, dest| {
         publish(tmp, dest)?;
         sync_dir(dest.parent().unwrap_or(Path::new(".")));
-        Ok(())
+        // 透明加密等过滤驱动（如 E-SafeNet）会在改名替换成受保护扩展名时改写文件并推进 mtime，
+        // 重新读取发布后的目标文件信息，避免沿用临时文件的旧 mtime 触发保存后误重载。
+        Ok(std::fs::metadata(dest).ok().map(|m| Metadata::from(&m)))
     })
 }
 
@@ -199,7 +200,9 @@ pub(super) fn save_local_bounded(
     write_local(path, options, true, write, |tmp, dest| {
         publish(tmp, dest)?;
         sync_dir(dest.parent().unwrap_or(Path::new(".")));
-        Ok(())
+        Ok(std::fs::symlink_metadata(dest)
+            .ok()
+            .map(|m| Metadata::from(&m)))
     })
 }
 
@@ -248,7 +251,7 @@ impl StagedSave {
         let mut temporary = PathBuf::new();
         let written = write_local(&anchor.path, options, true, write, |tmp, _| {
             temporary = tmp.to_owned();
-            Ok(())
+            Ok(None)
         })?;
         Ok(Self {
             target: real,
@@ -303,7 +306,7 @@ fn write_local(
     options: &SaveOptions<'_>,
     bounded: bool,
     write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
-    publish: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    publish: impl FnOnce(&Path, &Path) -> io::Result<Option<Metadata>>,
 ) -> Result<Metadata, SaveError> {
     let private = cfg!(unix) && options.private;
     let dir = path.parent().unwrap_or(Path::new("."));
@@ -315,10 +318,13 @@ fn write_local(
         // 重新创建后再保存。
         std::fs::create_dir_all(dir)?;
     }
-    let existing = if bounded {
-        std::fs::symlink_metadata(path).ok()
-    } else {
-        std::fs::metadata(path).ok()
+    let existing = match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            super::open::check_regular(meta.file_type().into())?;
+            Some(meta)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
     };
     check_version(path, options.expected)?;
     // `rename` 只检查目录的写权限，不检查目标文件的权限；目标文件只读时必须在此拒绝，
@@ -340,10 +346,7 @@ fn write_local(
         && existing
             .as_ref()
             .is_some_and(|metadata| rename_changes_identity(path, metadata));
-    if changes_identity && cfg!(unix) {
-        if in_place {
-            return Ok(write_in_place(path, options.bom, write)?);
-        }
+    if changes_identity && !in_place {
         return Err(SaveError::IdentityWouldChange);
     }
     // 为真时不改名，用临时文件覆盖目标的内容。
@@ -353,15 +356,17 @@ fn write_local(
     let (tmp, file) = match create_temporary(dir, &name, private || existing.is_some()) {
         Ok(created) => created,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(SaveError::TemporaryFile),
-        // 目录不可写而文件可写：无法创建临时文件，改为原地写入。
-        Err(e) if in_place && e.kind() == io::ErrorKind::PermissionDenied => {
-            return Ok(write_in_place(path, options.bom, write)?);
-        }
-        // 目录只读而文件可写（容器中单独挂载的文件）：临时文件放在系统的临时目录中，那里也只读时
-        // 放在主目录中。
-        Err(e) if in_place && e.kind() == io::ErrorKind::ReadOnlyFilesystem => {
+        // 目录中不能新建文件而文件可写（没有目录的写权限，或容器中单独挂载的文件）：临时文件放在
+        // 主目录中，那里也不能新建时放在系统的临时目录中。后者可能在内存中，断电后内容不保留。
+        Err(e)
+            if in_place
+                && matches!(
+                    e.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+        {
             overwrite = true;
-            [Some(std::env::temp_dir()), std::env::home_dir()]
+            [std::env::home_dir(), Some(std::env::temp_dir())]
                 .into_iter()
                 .flatten()
                 .find_map(|dir| create_temporary(&dir, &name, true).ok())
@@ -399,7 +404,7 @@ fn write_local(
         if !overwrite {
             match publish(&tmp, path) {
                 Err(e) if in_place && replace_refused(&e) => {}
-                result => return result.map(|()| written),
+                result => return result.map(|fresh| fresh.unwrap_or(written)),
             }
         }
         overwrite_from(&tmp, path, &mut keep)
@@ -413,9 +418,9 @@ fn write_local(
 /// 沿符号链接最多经过的层数（层）：与 Linux 解析路径时的上限（40）相同，超过时视为循环。
 const MAX_LINKS: usize = 40;
 
-/// `path` 是符号链接时，返回沿链接走到的第一个不是符号链接的路径（可以尚不存在）；`path`
-/// 不是符号链接、读不到链接或链接成环时返回 `None`。
-fn link_target(path: &Path) -> Option<std::path::PathBuf> {
+/// 沿本机符号链接 `path` 找到第一个不是符号链接的路径，目标可以尚不存在。
+/// `path` 不是符号链接、读不到链接或链接成环时返回 `None`。
+pub fn link_target(path: &Path) -> Option<std::path::PathBuf> {
     let is_link = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink());
     if !is_link(path) {
         return None;
@@ -450,17 +455,15 @@ fn write_content(
 
 /// 原地写入 `path`：截断后写入新内容，再同步到磁盘，返回写入后的文件信息。
 ///
-/// 不经过临时文件：写入中途失败（磁盘已满、进程中止）时文件只剩部分内容，因此只在改名替换不可行
-/// 或会改变文件属性时使用，见 [`save`]。
+/// 不经过临时文件：写入中途失败（磁盘已满、进程中止）时文件只剩部分内容，因此只在调用方指定时
+/// 和 Windows 桌面上使用，见 [`save`]。
 fn write_in_place(
     path: &Path,
     bom: bool,
     write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
 ) -> io::Result<Metadata> {
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(path)?;
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    truncate_for_overwrite(&file)?;
     // 关闭之后再取文件信息，原因见 [`save`] 中的说明。
     drop(write_content(file, bom, write)?);
     Ok(Metadata::from(&std::fs::metadata(path)?))
@@ -489,17 +492,9 @@ fn overwrite_from(tmp: &Path, path: &Path, keep: &mut bool) -> io::Result<Metada
             result => break result?,
         }
     };
-    // Windows 上其他程序锁住的内容不能写入，却会被截断，因此先确认能锁住整个文件。锁随即放开，
-    // 其他程序在写入期间仍可读取。文件系统不支持锁时照常写入。
-    if cfg!(windows) {
-        if let Err(std::fs::TryLockError::WouldBlock) = target.try_lock() {
-            /// 其他程序锁住了文件的一部分（`ERROR_LOCK_VIOLATION`）。
-            const LOCK_VIOLATION: i32 = 33;
-            return Err(io::Error::from_raw_os_error(LOCK_VIOLATION));
-        }
-        let _ = target.unlock();
-    }
-    target.set_len(0)?;
+    // 截断之前先让临时文件的目录项落盘，断电后仍能找到它。
+    sync_dir(tmp.parent().unwrap_or(Path::new(".")));
+    truncate_for_overwrite(&target)?;
     *keep = true;
     let written = write_content(target, false, |out| io::copy(&mut source, out).map(drop))
         .and_then(|target| {

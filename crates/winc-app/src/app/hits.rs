@@ -103,10 +103,16 @@ pub struct Hits {
     pub(crate) placeholder: Vec<(Rect, PlaceholderAction)>,
     /// 插件页面中各按钮的位置和标识。
     pub(crate) plugin_page: Vec<(Rect, crate::app::plugins::page_input::PageHit)>,
+    /// 插件页面中悬浮弹层的矩形范围与对应的 `plugin_page` 命中区间，按绘制顺序排列。
+    pub(crate) page_popovers: Vec<(Rect, std::ops::Range<usize>)>,
     /// 插件页面中接收放下的文件的输入框和容器，绘制时记录。
     pub(crate) page_drops: Vec<crate::app::plugins::page_input::PageDrop>,
     /// 只在指针进入图片时检查其中的热点。
     pub(crate) page_images: Vec<crate::app::plugins::page_input::ImageHit>,
+    /// 插件页面中本帧绘制的可见图片区域，右键菜单据此提供「复制图片」。
+    pub(crate) page_media: Vec<(Rect, DocumentId, crate::app::plugins::pages::MediaSource)>,
+    /// 插件页面的树形列表中本帧绘制的各行：所示的项的标识，文字是否没有完整显示。
+    pub(crate) page_items: Vec<(std::sync::Arc<str>, bool)>,
     /// 插件页面中比正文列宽、可以横向滚动的表格的位置。
     pub(crate) page_tables: Vec<crate::app::plugins::page_input::PageTable>,
     /// 已折叠行末尾 `⋯` 的可点击区域和行号，绘制时记录，点击后展开。
@@ -232,6 +238,8 @@ pub struct Hits {
     pub(crate) markdown_toc_tops: Vec<f32>,
     /// 标题指示条列出的各标题所在的顶层块，与 `markdown_toc_tops` 对应。
     pub(crate) markdown_toc_blocks: Vec<usize>,
+    /// 上一帧标题列表中因宽度不足被省略（`…`）的标题序号，悬停时显示完整标题提示。
+    pub(crate) markdown_toc_ellipsized: Vec<usize>,
     /// 上一帧 Markdown 预览左侧行号栏（含与正文的间距）的宽度，拖动把手据此定位。
     pub(crate) markdown_numbers: f32,
     /// PDF 预览缩略图栏中各页的位置，以及点击后正文滚动到的位置（逻辑像素）。
@@ -260,6 +268,15 @@ pub struct Hits {
 }
 
 impl Hits {
+    /// 返回覆盖窗口坐标 (`x`, `y`) 的最顶层插件悬浮弹层及其命中区间。
+    pub(crate) fn page_popover_at(&self, x: f32, y: f32) -> Option<(Rect, std::ops::Range<usize>)> {
+        self.page_popovers
+            .iter()
+            .rev()
+            .find(|(rect, _)| rect.contains(x, y))
+            .cloned()
+    }
+
     /// 清空全部记录，保留各列表已分配的内存；每帧开始绘制前调用。
     ///
     /// 字段在此逐个列出：新增字段而未在此处理时无法通过编译。
@@ -276,8 +293,11 @@ impl Hits {
             start,
             placeholder,
             plugin_page,
+            page_popovers,
             page_drops,
             page_images,
+            page_media,
+            page_items,
             page_tables,
             folded,
             long_lines,
@@ -328,6 +348,7 @@ impl Hits {
             markdown_toc,
             markdown_toc_tops,
             markdown_toc_blocks,
+            markdown_toc_ellipsized,
             markdown_numbers,
             suggest_card,
             search_preview,
@@ -368,8 +389,11 @@ impl Hits {
         suggest.clear();
         placeholder.clear();
         plugin_page.clear();
+        page_popovers.clear();
         page_drops.clear();
         page_images.clear();
+        page_media.clear();
+        page_items.clear();
         page_tables.clear();
         folded.clear();
         long_lines.clear();
@@ -420,6 +444,7 @@ impl Hits {
         markdown_toc.clear();
         markdown_toc_tops.clear();
         markdown_toc_blocks.clear();
+        markdown_toc_ellipsized.clear();
         pdf_thumbs.clear();
         *gif_toggle = Rect::default();
         pdf_tools.clear();

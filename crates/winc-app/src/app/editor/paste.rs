@@ -105,10 +105,7 @@ impl App {
             return false;
         }
         let (written, copy) = if paths.iter().any(|path| winc_backend::is_remote(path)) {
-            let lines: Vec<_> = paths
-                .iter()
-                .map(|p| winc_backend::native_lossy(p))
-                .collect();
+            let lines: Vec<_> = paths.iter().map(|p| winc_backend::host_text(p)).collect();
             let text = lines.join("\n");
             let written = self.clipboard.set_text(text.clone(), false);
             let copy = RemoteCopy {
@@ -214,10 +211,7 @@ impl App {
             }
             None => {
                 // 远端的文件写成那台主机上的路径，不写虚拟路径。
-                let paths: Vec<_> = files
-                    .iter()
-                    .map(|p| winc_backend::native_lossy(p))
-                    .collect();
+                let paths: Vec<_> = files.iter().map(|p| winc_backend::host_text(p)).collect();
                 self.run(Command::Paste(paths.join("\n")));
                 return;
             }
@@ -225,12 +219,22 @@ impl App {
         let Some(doc) = self.editor.active() else {
             return;
         };
-        let Some(path) = &doc.path else {
+        let Some(path) = doc.path.clone() else {
             return;
         };
         let target = PasteTarget::new(doc);
-        let root = self.editor.root().map(Path::to_path_buf);
-        let folder = paste::image_folder(path, self.config.markdown_image_folder.as_deref());
+        let needs_image_folder = files.iter().any(|f| paste::is_markdown_image(f));
+        let (root, folder) = if needs_image_folder {
+            let Some(resolved) = self.markdown_image_target(&path) else {
+                return;
+            };
+            resolved
+        } else {
+            (
+                self.editor.folder_of(&path).map(Path::to_path_buf),
+                dir.clone(),
+            )
+        };
         // 复制和计算相对链接都会解析真实路径：源、目标、项目目录中任一路径在远端都在后台处理。
         let at = work_place(&folder, [&dir].into_iter().chain(&root).chain(&files));
         self.file_work(
@@ -295,14 +299,15 @@ impl App {
         let Some(doc) = self.editor.active() else {
             return;
         };
-        let Some(path) = &doc.path else {
+        let Some(path) = doc.path.clone() else {
             return;
         };
         let target = PasteTarget::new(doc);
-        let root = self.editor.root().map(Path::to_path_buf);
-        let folder = paste::image_folder(path, self.config.markdown_image_folder.as_deref());
+        let Some((root, folder)) = self.markdown_image_target(&path) else {
+            return;
+        };
         let setting = self.config.markdown_image_name.as_deref();
-        let name = paste::image_name(path, setting, local_stamp);
+        let name = paste::image_name(&path, setting, local_stamp);
         let at = work_place(&folder, [&dir].into_iter().chain(&root));
         // 远端的目录写成「主机:路径」，出错时看得出写到了哪里。
         let shown = winc_editor::display_path(&folder, None);
@@ -331,6 +336,20 @@ impl App {
                 ),
             },
         );
+    }
+
+    /// 解析 Markdown 文档 `path` 所属的工作区文件夹及粘贴图片保存目录；
+    /// 配置中使用了 `${ProjectRoot}` 但文档不在任何打开的工作区目录内时提示错误并返回 `None`。
+    fn markdown_image_target(&mut self, path: &Path) -> Option<(Option<PathBuf>, PathBuf)> {
+        let root = self.editor.folder_of(path).map(Path::to_path_buf);
+        let setting = self.config.markdown_image_folder.as_deref();
+        match paste::image_folder(path, root.as_deref(), setting) {
+            Some(folder) => Some((root, folder)),
+            None => {
+                self.notify(NoticeKind::Error, t!("editor-paste-image-no-project-root"));
+                None
+            }
+        }
     }
 
     /// 文件写好后插入链接 `snippet`。远端的文件在后台读写，其间文档或选区变了时不插入（旧的

@@ -70,7 +70,10 @@ impl App {
     /// 处理顺序：取消文件树拖动、关闭「⋯」菜单、设置浮层（模态）、键位表中的快捷键，
     /// 最后按焦点分发。
     pub(in crate::app) fn on_key(&mut self, event: &KeyEvent) {
+        let composed = ime::composed_with_space(event, self.pointer.modifiers);
+        let event = composed.as_ref().unwrap_or(event);
         self.key_pressed(event);
+        self.sweep_ghost_text();
         self.settle_tree();
         if self.plugins.is_some()
             && event.state == ElementState::Pressed
@@ -120,9 +123,7 @@ impl App {
         {
             return;
         }
-        if self.preview.table_layout.filter_popover.is_some()
-            && self.table_filter_key(&event.logical_key, cmd)
-        {
+        if self.table_filter_takes_input() && self.table_filter_key(&event.logical_key, cmd) {
             return;
         }
         self.dismiss_hover_card();
@@ -220,8 +221,12 @@ impl App {
         // 链接地址的补全列表开着时，选择、写入和关掉列表的键先给它。
         if self.suggest_key(&event.logical_key)
             || matches!(event.logical_key, Key::Named(NamedKey::Escape))
-                && (self.escape_lsp_completion() || self.dismiss_lsp_signature())
+                && self.dismiss_editor_completion_on_escape()
         {
+            return;
+        }
+        // 幽灵文本可见时由编辑器接管 Tab 接受、Esc 取消。
+        if self.ghost_key(&event.logical_key) {
             return;
         }
         self.code_editor_key(&event.logical_key, event.physical_key, altgr);
@@ -229,13 +234,16 @@ impl App {
         // Vim 模式开启时，编辑区的按键先交给 Vim 层，列表中的移动按键换成方向键；Vim 层不处理
         // 的按键继续按原有的顺序处理。
         // 两步组合键的第二步仍由键位表处理；Vim 没有带 `Alt` 的命令，应用绑定的 `Alt` 组合归应用。
-        // 就地重命名期间按键照常输入，不交给 Vim 层。
+        // 就地重命名期间按键照常输入，不交给 Vim 层。插件预览中只有焦点所在的树形列表使用列表
+        // 按键。
+        let preview = self.preview_has_focus();
         if self.vim.is_some()
-            && !self.preview_has_focus()
             && !self.lsp_renaming()
             && self.input.pending_chord.is_none()
             && !self.alt_shortcut(event, &base)
-            && (self.vim_key_event(event) || self.vim_list_key(&event.logical_key, &base))
+            && (!preview && self.vim_key_event(event)
+                || (!preview || self.page_tree_focused())
+                    && self.vim_list_key(&event.logical_key, &base))
         {
             return;
         }
@@ -1018,14 +1026,10 @@ impl App {
 
     /// 处理对话框自身响应的按键（见 [`App::on_key_dialog`]）；按键须交给名称输入框时返回 `false`。
     pub(in crate::app) fn dialog_key(&mut self, key: &Key, base: &str, cmd: bool) -> bool {
-        let on_name = self.overlays.form_dialog.as_ref().is_none_or(|d| {
-            matches!(
-                d.focus,
-                winc_layout::DialogPart::Branch
-                    | winc_layout::DialogPart::Second
-                    | winc_layout::DialogPart::Third
-            )
-        });
+        if self.branch_suggestion_key(key) {
+            return true;
+        }
+        let on_name = self.dialog_text_focused();
         // 交互式变基的信息框是多行的：回车换行，⌘回车开始变基。
         let multiline = on_name
             && (self.overlays.form_dialog.as_ref())
@@ -1329,6 +1333,10 @@ impl App {
         let count = ws.rows().len();
 
         if count == 0 {
+            // 过滤后一行也没有时，`Esc` 同样关掉过滤框。
+            if matches!(key, Key::Named(NamedKey::Escape)) {
+                self.close_tree_filter();
+            }
             return;
         }
 

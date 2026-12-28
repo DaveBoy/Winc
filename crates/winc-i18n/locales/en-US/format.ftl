@@ -82,6 +82,11 @@ format-save-step-failed = didn’t { $task ->
         [fix] fix
        *[other] format
     }: { $error }
+format-organize-note = organized imports ({ $count ->
+        [one] { $count } line
+       *[other] { $count } lines
+    }) with { $tool }
+format-organize-failed = didn’t organize imports: { $error }
 format-saved-with-notes = Saved { $name }; { $notes }
 format-note-separator = { "; " }
 format-clean = Already formatted; no changes needed
@@ -163,7 +168,7 @@ format-transcript-note = (Working directory: the file’s folder; { $status })
 format-tool-error = “{ $tool }” failed (exit code { $code })
 format-tool-exited = “{ $tool }” quit unexpectedly
 format-no-output = “{ $tool }” returned no output
-format-tool-edited-file = “{ $tool }” modified the file on disk; use { "{temp-file}" } instead of { "{file}" } in the command
+format-output-unrelated = “{ $tool }” returned output unrelated to the text, so nothing was applied
 format-temp-file-local-only = The command for “{ $tool }” uses { "{temp-file}" }, which works only for local files
 format-temp-file-failed = Couldn’t use a temporary file: { $error }
 format-output-not-utf8 = Output from “{ $tool }” isn’t UTF-8 text

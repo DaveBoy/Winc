@@ -578,8 +578,10 @@ impl App {
             AppCommand::New { path: None } => self.new_file(),
             AppCommand::BufferStep(step) => {
                 let count = self.editor.tab_count();
-                for _ in 0..step.unsigned_abs().min(count) {
-                    self.cycle_tab(step > 0);
+                if count > 0 {
+                    let current = self.editor.active.unwrap_or(0);
+                    let offset = step.rem_euclid(count as isize) as usize;
+                    self.activate_tab((current + offset) % count);
                 }
             }
             AppCommand::BufferNumber(number) => self.vim_activate(number.checked_sub(1)),
@@ -596,6 +598,7 @@ impl App {
             }
             AppCommand::List(listing) => self.vim_show_list(listing),
             AppCommand::Definition => self.go_to_definition(),
+            AppCommand::Rename => self.show_lsp_rename(),
             AppCommand::Hover => self.show_lsp_hover(),
             AppCommand::SearchFiles => _ = self.run_action(Action::FindInFiles),
             AppCommand::OpenFile => self.vim_open_file(),
@@ -788,6 +791,7 @@ impl App {
     /// 设置由应用保存的选项：改动只在本次运行中生效，配置文件中的值记在 [`Kept`] 里。
     pub(super) fn vim_set_option(&mut self, option: HostOption, value: usize) {
         let on = value != 0;
+        let diff = self.diff_active() || self.combined_active();
         let tab_width = self.editor.active_tab_width();
         let config = &mut self.config;
         let Some(kept) = self.vim.as_mut().map(|state| &mut state.kept) else {
@@ -800,8 +804,12 @@ impl App {
                 self.relayout();
             }
             HostOption::Wrap => {
-                kept.word_wrap.get_or_insert(config.word_wrap);
-                config.word_wrap = Some(on);
+                if diff {
+                    kept.word_wrap.get_or_insert(config.word_wrap);
+                    config.word_wrap = Some(on);
+                } else if let Some(doc) = self.editor.active_mut() {
+                    doc.set_word_wrap_override(Some(on));
+                }
                 self.word_wrap_changed();
             }
             HostOption::List => {

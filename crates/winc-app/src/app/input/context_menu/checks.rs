@@ -28,10 +28,10 @@ impl App {
         {
             return Some(*selected == Some(i));
         }
-        if let (Some(MenuTarget::PageSelect(_, _, _, selected)), MenuCommand::PageOption(i)) =
+        if let (Some(MenuTarget::PageSelect(_, _, _, _, selected)), MenuCommand::PageOption(i)) =
             (target, command)
         {
-            return Some(selected.map(usize::from) == Some(i));
+            return selected.map(|selected| usize::from(selected) == i);
         }
         if let Some(&MenuTarget::MarkdownBlock(element, _)) = target {
             return match command {
@@ -75,6 +75,9 @@ impl App {
         }
         if let MenuCommand::ShowTab(i) = command {
             return Some(self.editor.active == Some(i));
+        }
+        if let MenuCommand::ShowTableSheet(i) = command {
+            return Some(self.active_table().is_some_and(|v| v.sheet == i));
         }
         if let MenuCommand::DebugSelect(i) = command {
             return Some(self.debug_choice(&self.debug_choices()) == Some(i));
@@ -150,7 +153,25 @@ impl App {
             return Some(self.config.outline != Some(false));
         }
         if command == MenuCommand::TerminalMaximize {
-            return Some(self.terminal.dock(self.terminal_action_dock()).maximized);
+            let dock = match &self.overlays.context_menu {
+                Some(ContextMenu {
+                    target: MenuTarget::TerminalMore(dock, _),
+                    ..
+                }) => *dock,
+                _ => self.terminal_action_dock(),
+            };
+            return Some(self.terminal.dock(dock).maximized);
+        }
+        if let MenuCommand::PickTerminal(index, pane) = command {
+            let active = !self.aux_tab_shown_in_group(self.terminal.group_at)
+                && self.terminal.active == index
+                && pane.is_none_or(|at| {
+                    self.terminal
+                        .tabs
+                        .get(index)
+                        .is_some_and(|tab| tab.pane_at() == at)
+                });
+            return Some(active);
         }
         if command == MenuCommand::MarkdownLineNumbers {
             return Some(self.markdown_line_numbers_on());

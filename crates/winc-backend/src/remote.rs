@@ -34,7 +34,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub use deploy::{Abort, ConnectError, Deploy, Program, Stage, encode_powershell};
-pub use docker::{Container, list_containers};
+pub use docker::{Container, list_containers, set_docker_environment};
 pub use forward::{
     Origin, PortForward, forward_manual, forward_port, is_loopback, open_port, port_forwards,
     stop_port_forward, stop_port_forwards,
@@ -49,7 +49,7 @@ pub use registry::{
 pub use running::{Feed, Running, Stopper, spawn};
 #[cfg(feature = "test-support")]
 pub use server::{Builtin, register_builtin};
-pub use server::{answer_from_server, serve};
+pub use server::{answer_from_server, serve, set_askpass_display};
 pub use session::Session;
 #[cfg(unix)]
 pub use terminal::serve_terminal;

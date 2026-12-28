@@ -274,6 +274,7 @@ git-worktree-trash-failed = Couldn’t remove worktree “{ $name }”: { $error
 git-worktree-remove-record-failed = The folder was moved to the { common-trash }, but the worktree record couldn’t be removed from Git ({ $error }). Use “Prune Stale Worktrees” later
 git-worktree-branch-deleted = Deleted branch “{ $branch }”
 git-worktree-branch-delete-failed = The folder was moved to the { common-trash }, but branch “{ $branch }” couldn’t be deleted: { $error }
+git-worktree-branch-delete-failed-remote = The folder on the remote host was deleted, but branch “{ $branch }” couldn’t be deleted: { $error }
 git-op-checkout-new-worktree = checking out “{ $name }” in a new worktree
 git-op-checkout-commit-new-worktree = checking out { $commit } in a new worktree
 git-op-prune-worktrees = pruning stale worktrees
@@ -500,8 +501,14 @@ git-push-confirm-more = { $count ->
 }
 git-push-confirm-push-button = Push
 git-push-confirm-sync = Sync with { $upstream }?
-git-push-confirm-sync-detail = Pulls { $behind } and pushes { $ahead } commits with { $target }.
-git-push-confirm-sync-detail-to = Pulls { $behind } commits from { $target } and pushes { $ahead } to { $destination }.
+git-push-confirm-sync-detail = { $ahead ->
+    [one] Pulls { $behind } and pushes { $ahead } commit with { $target }.
+   *[other] Pulls { $behind } and pushes { $ahead } commits with { $target }.
+}
+git-push-confirm-sync-detail-to = { $behind ->
+    [one] Pulls { $behind } commit from { $target } and pushes { $ahead } to { $destination }.
+   *[other] Pulls { $behind } commits from { $target } and pushes { $ahead } to { $destination }.
+}
 git-push-confirm-sync-button = Sync
 git-push-form-title = Push { $branch }
 git-push-multi-title = Push Commits
@@ -580,6 +587,8 @@ git-commit-partial-not-utf8 = “{ $name }” isn’t UTF-8 text, so its changes
 git-partial-link = “{ $name }” is a symbolic link, so its changes can only be staged, committed or discarded as a whole
 git-discard-partial-not-utf8 = “{ $name }” isn’t UTF-8 text, so its changes can’t be partially discarded
 git-rollback-nothing-unstaged = No unstaged changes to roll back
+git-rollback-occupied = Rolling back would overwrite “{ $name }”. Move it somewhere else first.
+git-restore-occupied = “{ $name }” is where a folder has to be restored. Move it somewhere else first.
 git-stage-partial-not-utf8 = “{ $name }” isn’t UTF-8 text, so its changes can’t be partially staged
 git-stage-failed = Couldn’t update the staging area: { $error }
 git-stage-nothing = The current file has no unstaged changes
@@ -724,6 +733,8 @@ git-carry-conflict = Finished { $what }; some uncommitted changes conflict with 
 git-carry-kept = Finished { $what }, but the uncommitted changes couldn’t be restored and remain in the stash
 git-switch-failed-restored = { $error } (your uncommitted changes were restored)
 git-switch-failed-stashed = { $error } (your uncommitted changes are stashed and can be restored from the stash list)
+git-switch-index-kept = The working tree was restored, but the staged versions couldn’t be and remain in the stash
+git-switch-drop-failed = The changes were restored, but the stash couldn’t be deleted: { $error }
 git-switch-stash-message = Changes on “{ $branch }” before switching branches
 git-commit-button-nothing = No Changes to Commit
 git-branch-picker-empty = No matching branches
@@ -835,7 +846,10 @@ git-op-new-worktree = creating worktree “{ $name }”
 
 git-op-checkout-commit = checking out { $commit }
 git-op-cherry-pick = cherry-picking { $commit }
-git-op-cherry-pick-commits = cherry-picking { $count } commits
+git-op-cherry-pick-commits = { $count ->
+    [one] cherry-picking { $count } commit
+   *[other] cherry-picking { $count } commits
+}
 git-op-revert = reverting { $commit }
 git-op-reset = resetting “{ $branch }” to { $commit }
 git-op-reset-hard = hard resetting “{ $branch }” to { $commit }
@@ -1111,3 +1125,39 @@ git-generate-prompt-failed = Cannot access the commit message prompt: { $error }
 
 git-log-repositories-all = All repositories
 git-log-repositories-count = { $count } repositories
+git-commit-graph-slow = Loading Git log for “{ $name }” was slow
+git-commit-graph-slow-detail = Building Git’s commit-graph index speeds up commit graph loading.
+git-commit-graph-build = Build Index
+git-commit-graph-building = Building commit-graph index for “{ $name }”…
+git-commit-graph-done = Built commit-graph index for “{ $name }”
+git-commit-graph-failed = Couldn’t build commit-graph index for “{ $name }”: { $error }
+
+git-conflict-use-current = Accept Current
+git-conflict-use-current-target = Accept Current ({ $target })
+git-conflict-use-incoming = Accept Incoming
+git-conflict-use-incoming-target = Accept Incoming ({ $target })
+git-conflict-resolve-current-one = Accept Current Version for “{ $name }”?
+git-conflict-resolve-current-many = { $count ->
+    [one] Accept Current Version for { $count } Conflicted File?
+   *[other] Accept Current Version for { $count } Conflicted Files?
+}
+git-conflict-resolve-incoming-one = Accept Incoming Version for “{ $name }”?
+git-conflict-resolve-incoming-many = { $count ->
+    [one] Accept Incoming Version for { $count } Conflicted File?
+   *[other] Accept Incoming Version for { $count } Conflicted Files?
+}
+git-conflict-resolve-detail = Working tree changes in the selected files will be overwritten with the chosen version and marked as resolved. This can’t be undone.
+git-conflict-resolve-detail-target = Working tree changes in the selected files will be replaced with the version from “{ $target }” and marked as resolved. This can’t be undone.
+git-conflict-resolve-detail-rebase = During a rebase, “Current” is the target base ({ $ours }) and “Incoming” is the commit being replayed ({ $theirs }). Working tree changes in the selected files will be overwritten and marked as resolved. This can’t be undone.
+git-op-accept-current = { $count ->
+    [one] Accept current version ({ $count } file)
+   *[other] Accept current version ({ $count } files)
+}
+git-op-accept-incoming = { $count ->
+    [one] Accept incoming version ({ $count } file)
+   *[other] Accept incoming version ({ $count } files)
+}
+git-op-mark-resolved-many = { $count ->
+    [one] Mark { $count } file as resolved
+   *[other] Mark { $count } files as resolved
+}

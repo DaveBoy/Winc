@@ -149,13 +149,16 @@ impl BuiltIn {
             .unwrap_or_else(|| Self::default_for(dark))
     }
 
-    /// 从给定的基本颜色生成配色，再应用此主题的调整。
+    /// 外观一致时沿用内置主题的调整，最后应用文件中明确指定的颜色。
     pub(super) fn build(&self, tokens: Tokens) -> Palette {
-        let palette = Palette::build(tokens);
-        match self.adjust {
-            Some(adjust) => adjust(palette),
-            None => palette,
+        let mut palette = Palette::build(tokens);
+        if tokens.dark == self.tokens.dark
+            && let Some(adjust) = self.adjust
+        {
+            palette = adjust(palette);
         }
+        tokens.overrides.apply(&mut palette);
+        palette
     }
 }
 

@@ -156,8 +156,8 @@ pub struct Vim {
     insert: Option<insert::Session>,
     /// 进行中的插入是否持有一个未结束的撤销分组。
     insert_group: bool,
-    /// 上一次可视模式的选区，供 `gv` 恢复。
-    last_visual: Option<Visual>,
+    /// 上一次可视模式的选区，以及起点与光标当时的行与列，供 `gv` 恢复。
+    last_visual: Option<(Visual, [(usize, usize); 2])>,
     /// 最近一次交给宿主的选区；宿主的选区与之不同时说明选区被其他操作改动过。
     shown: Option<Selection>,
     /// 是否正在重放上一次修改；重放期间不更新记录。
@@ -188,6 +188,8 @@ pub struct Vim {
     recording: Option<macros::Recording>,
     /// 等待回放的按键，以及各按键是否经过用户的映射。
     typeahead: VecDeque<(Key, bool)>,
+    /// 立即回放的嵌套层数。
+    play_depth: usize,
     /// 回放的预算；最外层的一次按键结束时清除。
     budget: Option<macros::Budget>,
     /// 回放的上限：按键数与时间。
@@ -196,6 +198,8 @@ pub struct Vim {
     aborted: bool,
     /// 最近一次按键中是否有命令失败。
     failed: bool,
+    /// 本次按键中是否已有保存或切换文档的命令交给宿主，见 [`Vim::hand_over`]。
+    handed_over: bool,
     /// 进行中的逐处确认。
     confirm: Option<substitute::Confirm>,
     /// 是否正在逐行执行 `:g` 的命令。
@@ -235,10 +239,12 @@ impl Default for Vim {
             line_literal: false,
             recording: None,
             typeahead: VecDeque::new(),
+            play_depth: 0,
             budget: None,
             limits: (macros::MAX_STEPS, macros::MAX_TIME),
             aborted: false,
             failed: false,
+            handed_over: false,
             confirm: None,
             in_global: false,
             sandboxed: false,
@@ -348,6 +354,7 @@ impl Vim {
             host.end_group();
         }
         self.budget = None;
+        self.handed_over = false;
     }
 
     /// 提示出错的 `message`，并记下命令已失败。
@@ -398,10 +405,13 @@ impl Vim {
         handled
     }
 
-    /// 插入模式中执行的一条命令已经结束时回到插入模式并返回真；命令仍在等待输入或逐处确认时
-    /// 不结束。
+    /// 插入模式中执行的一条命令已经结束时回到插入模式并返回真。命令仍在等待输入、逐处确认或
+    /// 处于可视模式时不结束。
     fn resume_if_done(&mut self, host: &mut impl Host) -> bool {
-        let done = self.oneshot.is_some() && self.prompt().is_none() && self.confirm.is_none();
+        let done = self.oneshot.is_some()
+            && self.prompt().is_none()
+            && self.confirm.is_none()
+            && self.visual.is_none();
         if done {
             self.resume_insert(host);
         }
@@ -612,7 +622,7 @@ impl Vim {
             && host.mark(name).is_none()
         {
             let line = movement.motion == Motion::MarkLine;
-            if !host.app(AppCommand::GlobalMark { name, line }) {
+            if !self.hand_over(host, AppCommand::GlobalMark { name, line }) {
                 self.error(host, Message::NoMark(name));
             }
             return;
@@ -810,8 +820,12 @@ impl Vim {
         applied
     }
 
-    /// 文档只读时提示并返回真。
+    /// 文档只读，或已有保存、切换文档的命令交给宿主时，提示并返回真。
     fn blocked(&mut self, host: &mut impl Host) -> bool {
+        if self.handed_over {
+            self.error(host, Message::Unsupported);
+            return true;
+        }
         let blocked = host.read_only();
         if blocked {
             self.error(host, Message::ReadOnly);
@@ -822,8 +836,9 @@ impl Vim {
     /// 离开可视模式，记下选区供 `gv` 与 `<`、`>` 标记使用；光标的位置由调用方设置。
     fn end_visual(&mut self, host: &mut impl Host) {
         if let Some(visual) = self.visual.take() {
-            self.last_visual = Some(visual);
             let text = host.text();
+            let ends = [visual.anchor, visual.cursor].map(|pos| text.pos_to_line_col(pos));
+            self.last_visual = Some((visual, ends));
             let (mut low, mut high) = (
                 visual.anchor.min(visual.cursor),
                 visual.anchor.max(visual.cursor),
@@ -832,6 +847,8 @@ impl Vim {
                 low = text.line_start(text::line_of(text, low));
                 high = text.line_end(text::line_of(text, high));
             }
+            // 不越过最后一个字符，在行尾插入的新行不会带走标记。
+            high = high.min(text::last_char(text, text::line_of(text, high)));
             host.set_mark('<', low);
             host.set_mark('>', high);
         }
@@ -945,6 +962,9 @@ impl Vim {
                 self.join_lines(shared, host, command, action == Action::JoinLines);
             }
             Action::Undo | Action::Redo => {
+                if self.handed_over {
+                    return self.error(host, Message::Unsupported);
+                }
                 let times = command.count.unwrap_or(1);
                 // 重做之后光标回到修改之前所在的行与列，而不是修改之后的位置；该行已不存在时
                 // 放在最后一行的行首。
@@ -1034,6 +1054,7 @@ impl Vim {
                 self.repeat_substitute(shared, host, action == Action::RepeatSubstituteAll);
             }
             Action::Definition
+            | Action::Rename
             | Action::Keyword
             | Action::SearchFiles
             | Action::OpenFile
@@ -1060,6 +1081,7 @@ impl Vim {
         let step = isize::try_from(number.unwrap_or(1)).unwrap_or(isize::MAX);
         let command = match action {
             Action::Definition => AppCommand::Definition,
+            Action::Rename => AppCommand::Rename,
             Action::Keyword => AppCommand::Hover,
             Action::SearchFiles => AppCommand::SearchFiles,
             Action::OpenFile => AppCommand::OpenFile,
@@ -1083,7 +1105,7 @@ impl Vim {
             self.end_visual(host);
             self.settle(host, visual.cursor);
         }
-        if !host.app(command) {
+        if !self.hand_over(host, command) {
             self.error(host, Message::Unsupported);
         }
     }
@@ -1147,19 +1169,34 @@ impl Vim {
 
     /// `gv`：恢复上一次的可视选区；已在可视模式时与当前的选区交换。
     fn reselect(&mut self, host: &mut impl Host) {
-        let Some(mut last) = self.last_visual else {
+        let Some((mut last, [anchor_at, cursor_at])) = self.last_visual else {
+            self.failed = true;
             return;
         };
         let text = host.text();
-        let clamp = |pos: usize| {
-            let line = text::line_of(text, pos.min(text.end_pos()));
-            pos.clamp(text.line_start(line), text.line_end(line))
+        let line = |pos: usize| text::line_of(text, pos.min(text.end_pos()));
+        let mut lines = ['<', '>'].map(|mark| host.mark(mark).map(line));
+        // 跨行的选区被删除或合并之后，标记不再指示选区的两端：两个标记落在同一行上，或后一个
+        // 已删除而前一个移到了它之后。
+        let lost = match lines {
+            [Some(low), Some(high)] => low == high && anchor_at.0 != cursor_at.0,
+            [Some(low), None] => low > line(last.anchor.max(last.cursor)),
+            _ => false,
         };
-        last.anchor = clamp(last.anchor);
-        last.cursor = clamp(last.cursor);
-        if let Some(current) = self.visual {
-            self.last_visual = Some(current);
+        if lost {
+            lines = [None; 2];
+        } else if last.anchor > last.cursor {
+            lines.reverse();
         }
+        // 所在的行取自随编辑移动的标记，列保持不变。没有可用的标记时沿用原来的位置。
+        let end = |at: Option<usize>, old: usize, col: usize| {
+            let row = at.unwrap_or_else(|| line(old));
+            let (from, to) = (text.line_start(row), text.line_end(row));
+            at.map_or(old, |_| from + col).clamp(from, to)
+        };
+        last.anchor = end(lines[0], last.anchor, anchor_at.1);
+        last.cursor = end(lines[1], last.cursor, cursor_at.1);
+        self.end_visual(host);
         self.visual = Some(last);
         self.mode = Mode::Visual;
         self.goto(host, last.cursor, WantUpdate::Recompute);

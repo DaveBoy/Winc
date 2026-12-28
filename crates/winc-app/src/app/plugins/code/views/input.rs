@@ -246,12 +246,23 @@ impl App {
             return Some(true);
         }
         let (i, x, y) = m.point(pos)?;
+        if self.jump_modifier() && m.live.is_some() && m.book.as_ref().is_some_and(|b| b.mapped) {
+            return Some(true);
+        }
         v.layers
             .get(m, i)?
             .nearest(x, y)?
             .bounds
             .contains(x, y)
             .then_some(false)
+    }
+
+    fn jump_modifier(&self) -> bool {
+        if cfg!(target_os = "macos") {
+            self.pointer.modifiers.super_key()
+        } else {
+            self.pointer.modifiers.control_key()
+        }
     }
 
     /// 在普通页面文字之前定位视口内的文字。
@@ -386,6 +397,7 @@ impl App {
             return;
         }
         let shift = self.pointer.modifiers.shift_key();
+        let primary = self.jump_modifier();
         let Some(v) = self.views_mut() else { return };
         let Some(m) = v.mounts.iter_mut().find(|m| m.view == d.view) else {
             return;
@@ -394,7 +406,7 @@ impl App {
             return;
         }
         if d.link.is_none() && !d.extending && !shift {
-            if m.jump_at(pos) {
+            if primary && m.jump_at(pos) {
                 let plugin = m.plugin.clone();
                 self.code_interacted(&plugin);
             }

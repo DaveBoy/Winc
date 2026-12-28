@@ -281,6 +281,10 @@ impl Document {
             return;
         }
 
+        if command == Command::ToggleComment {
+            self.prepare_jsx_comment();
+        }
+
         // `Command::Duplicate` 的事务已包含全部选区。
         let whole = matches!(command, Command::Undo | Command::Redo | Command::Duplicate);
         if self.has_cursors() && !whole {
@@ -321,7 +325,9 @@ impl Document {
                 if self.grown.last().map(|&(_, to)| to) != Some(self.selection) {
                     self.grown.clear();
                 }
-                if let Some(next) = transform::expand_selection(&self.text, self.selection) {
+                let quoted = self.highlighter.quoted_brackets(&self.text);
+                let next = transform::expand_selection(&self.text, self.selection, quoted);
+                if let Some(next) = next {
                     self.grown.push((self.selection, next));
                     self.selection = next;
                 }
@@ -381,6 +387,13 @@ impl Document {
             command if command.is_edit() => {
                 if let Some(transaction) = self.transaction(&command, tab_width, auto_pairs, None) {
                     self.apply(transaction);
+                }
+            }
+            Command::JumpToBracket => {
+                let quoted = self.highlighter.quoted_brackets(&self.text);
+                let target = transform::jump_to_bracket(&self.text, self.selection.head, quoted);
+                if let Some(target) = target {
+                    self.selection = Selection::point(target);
                 }
             }
             command => {
@@ -533,10 +546,18 @@ impl Document {
             Command::DocStart { extend } => sel.moved_to(0, extend),
             Command::DocEnd { extend } => sel.moved_to(text.end_pos(), extend),
             Command::SelectAll => Selection::new(0, text.end_pos()),
-            Command::JumpToBracket => {
-                transform::jump_to_bracket(text, sel.head).map_or(sel, Selection::point)
-            }
             _ => sel,
+        }
+    }
+
+    /// 切换行注释之前，把词法分析推进到最后一处选区的第一行。
+    ///
+    /// JSX 标签之间的注释写法由词法状态决定，前一次修改之后的各行可能尚未重新分析。
+    pub(crate) fn prepare_jsx_comment(&mut self) {
+        if matches!(self.highlighter.language().id, "javascript" | "tsx") {
+            let last = self.all_selections().map(|sel| sel.from()).max();
+            let line = self.text.line_of(last.unwrap_or(0));
+            self.highlighter.prepare(&self.text, line);
         }
     }
 
@@ -567,6 +588,12 @@ impl Document {
             self.highlighter.comment_scope(text, sel, scan)
         } else {
             (Some(sel), language)
+        };
+        let code = match command {
+            Command::ToggleComment => (self.highlighter)
+                .jsx_comment_language(text.line_of(sel.from()))
+                .unwrap_or(code),
+            _ => code,
         };
         let options = EditOptions {
             tab_width,
@@ -716,9 +743,9 @@ fn insert(
         '(' => Some(')'),
         '[' => Some(']'),
         '{' => Some('}'),
-        // 单引号不是字符串定界符的语言（如 Rust），单引号多用于生命周期，不补全。
-        '\'' if !wrapping && !language.single_quote_string => None,
-        '`' if !wrapping && !language.backtick_string => None,
+        // Rust 生命周期、Markdown 英文撇号等易冲突的语言不自动补全单引号/反引号。
+        '\'' if !wrapping && !language.auto_pair_single_quote() => None,
+        '`' if !wrapping && !language.auto_pair_backtick() => None,
         // 紧跟在单词之后的引号多用作撇号（如 don't），不补全；紧跟在同种引号之后时通常是在
         // 输入连续引号（```、"""），同样不补全。
         '"' | '\'' | '`' => (wrapping || !follows_word_or_quote(prev, c)).then_some(c),
@@ -837,8 +864,10 @@ fn inside_empty_pair(
     match (open, close) {
         ('(', ')') | ('[', ']') | ('{', '}') => true,
         ('"', '"') => quotes_pair(text, open_at, open, language),
-        ('\'', '\'') => language.single_quote_string && quotes_pair(text, open_at, open, language),
-        ('`', '`') => language.backtick_string && quotes_pair(text, open_at, open, language),
+        ('\'', '\'') => {
+            language.auto_pair_single_quote() && quotes_pair(text, open_at, open, language)
+        }
+        ('`', '`') => language.auto_pair_backtick() && quotes_pair(text, open_at, open, language),
         pair => language.cjk_pairs && CJK_PAIRS.contains(&pair),
     }
 }

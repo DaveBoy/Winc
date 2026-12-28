@@ -9,10 +9,19 @@ use super::*;
 const METADATA_BATCH: usize = 4096;
 
 impl Connection {
-    /// 取若干远端路径的文件信息（跟随符号链接），结果与 `paths` 的顺序对应。
+    /// 取若干远端路径的文件信息，结果与 `paths` 的顺序对应，`follow` 为是否跟随符号链接。
     ///
     /// 每 [`METADATA_BATCH`] 个路径一次往返：各应答合计不能超过一帧。
-    pub(crate) fn metadata_many(&self, paths: &[&[u8]]) -> io::Result<Vec<io::Result<Metadata>>> {
+    pub(crate) fn metadata_many(
+        &self,
+        paths: &[&[u8]],
+        follow: bool,
+    ) -> io::Result<Vec<io::Result<Metadata>>> {
+        let kind = if follow {
+            kind::METADATA
+        } else {
+            kind::SYMLINK_METADATA
+        };
         let decode = |reply: Vec<u8>| {
             let mut reply = Reader::new(&reply);
             let metadata = wire::read_metadata(&mut reply)?;
@@ -22,7 +31,7 @@ impl Connection {
         let mut found = Vec::with_capacity(paths.len());
         for paths in paths.chunks(METADATA_BATCH) {
             let requests: Vec<(u8, Vec<u8>)> = (paths.iter())
-                .map(|path| (kind::METADATA, Writer::default().bytes(path).finish()))
+                .map(|path| (kind, Writer::default().bytes(path).finish()))
                 .collect();
             let replies = self.batch(&requests)?;
             found.extend(replies.into_iter().map(|reply| reply.and_then(decode)));
@@ -194,6 +203,9 @@ impl Connection {
 
     /// 把远端文件 `path` 的权限位设为 `mode`。
     pub(crate) fn set_mode(&self, path: &[u8], mode: u32) -> io::Result<()> {
+        if self.host.is_windows() {
+            return Ok(());
+        }
         let payload = Writer::default().bytes(path).u32(mode).finish();
         self.command(kind::SET_MODE, payload)
     }
@@ -221,14 +233,13 @@ impl Connection {
     pub(crate) fn save(
         &self,
         path: &[u8],
-        bom: bool,
-        in_memory: bool,
+        options: &crate::fs::SaveOptions<'_>,
         write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
     ) -> Result<(Metadata, Option<Vec<u8>>), SaveError> {
         let begin = Writer::default()
             .bytes(path)
-            .flag(bom)
-            .flag(in_memory)
+            .flag(options.bom)
+            .flag(options.in_memory)
             .finish();
         let (id, replies) = self.link.send(kind::SAVE_BEGIN, &begin)?;
         let mut upload = Upload {
@@ -244,8 +255,14 @@ impl Connection {
             self.link.cancel(id);
             return Err(error.into());
         }
-        let end = Writer::default().u8(kind::SAVE_RESOLVED).finish();
-        self.link.write(kind::SAVE_END, id, &end)?;
+        let mut end = Writer::default().u8(kind::SAVE_RESOLVED);
+        if let Some(expected) = options.expected {
+            end = end.flag(expected.is_some());
+            if let Some(metadata) = expected {
+                end = wire::write_metadata(end, metadata);
+            }
+        }
+        self.link.write(kind::SAVE_END, id, &end.finish())?;
         let reply = match replies.recv_timeout(STALL) {
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let waiting = || (self.link.waiting.lock()).unwrap_or_else(PoisonError::into_inner);

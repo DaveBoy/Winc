@@ -24,22 +24,26 @@ impl<'a, 'input> Parser<'a, 'input> {
         else {
             return;
         };
-        let pixels = match self.images.get(link) {
-            Some(cached) => cached.clone(),
-            None => {
-                let budget = self.image_limit.unwrap_or(crate::image::PIXELS_MAX) * 4;
-                let loaded = self.load_image(link).filter(|p| {
-                    let bytes = self.image_bytes + p.rgba.len() as u64;
-                    if bytes > budget {
-                        self.miss(winc_i18n::t!("preview-svg-missing-images-too-large"));
-                        return false;
-                    }
-                    self.image_bytes = bytes;
-                    true
-                });
-                let loaded = loaded.map(Arc::new);
-                self.images.insert(link, loaded.clone());
-                loaded
+        let pixels = if let Some(cached) = self.preloaded.and_then(|map| map.get(link)) {
+            Some(Arc::clone(cached))
+        } else {
+            match self.images.get(link) {
+                Some(cached) => cached.clone(),
+                None => {
+                    let budget = self.image_limit.unwrap_or(crate::image::PIXELS_MAX) * 4;
+                    let loaded = self.load_image(link).filter(|p| {
+                        let bytes = self.image_bytes + p.rgba.len() as u64;
+                        if bytes > budget {
+                            self.miss(winc_i18n::t!("preview-svg-missing-images-too-large"));
+                            return false;
+                        }
+                        self.image_bytes = bytes;
+                        true
+                    });
+                    let loaded = loaded.map(Arc::new);
+                    self.images.insert(link, loaded.clone());
+                    loaded
+                }
             }
         };
         let Some(pixels) = pixels else {
@@ -113,9 +117,16 @@ impl<'a, 'input> Parser<'a, 'input> {
                 self.miss(winc_i18n::t!("preview-svg-missing-remote-images"));
                 return None;
             }
-            let path = Path::new(path);
-            let full = if path.is_absolute() {
-                path.to_path_buf()
+            let full = if let Some(base) =
+                self.base.as_deref().filter(|p| winc_backend::is_remote(p))
+            {
+                winc_backend::resolve(base, path)?
+            } else if cfg!(windows)
+                && matches!(path.as_bytes(), [b'/', drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+            {
+                PathBuf::from(&path[1..])
+            } else if Path::new(path).is_absolute() {
+                PathBuf::from(path)
             } else {
                 self.base.as_ref()?.join(path)
             };

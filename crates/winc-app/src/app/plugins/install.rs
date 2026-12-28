@@ -103,7 +103,7 @@ impl Drop for TempDirGuard {
 /// 已校验的安装来源和需要替换的版本。
 #[derive(Debug, Clone)]
 pub struct InstallPlugin {
-    source: PathBuf,
+    pub(super) source: PathBuf,
     /// 来源为压缩包时插件在包中的目录前缀（以 `/` 结尾，位于根目录时为空串）。
     archive: Option<String>,
     root: PathBuf,
@@ -123,7 +123,11 @@ pub struct InstallPlugin {
     /// 更新时新版本的版本号和目录内容都与已安装的相同：不替换目录，只记下新的来源。
     pub(super) unchanged: bool,
     /// 清单为本机声明的预编译程序，安装时下载并解压到 [`BIN_DIR`]。没有声明时为 `None`。
-    binary: Option<Binary>,
+    pub(super) binary: Option<Binary>,
+    /// 来源为 ZIP 压缩包时原始归档字节的 SHA-256（小写十六进制），供风险清单匹配。
+    pub(super) archive_sha256: Option<String>,
+    /// 用户已在风险警告对话框中确认继续安装。
+    pub(super) risk_confirmed: bool,
 }
 
 impl InstallPlugin {
@@ -373,7 +377,10 @@ fn free_folder(root: &Path, id: &str) -> PathBuf {
     path
 }
 
-fn installed(root: &Path, id: &str) -> Result<Option<(PathBuf, Option<String>)>, String> {
+pub(super) fn installed(
+    root: &Path,
+    id: &str,
+) -> Result<Option<(PathBuf, Option<String>)>, String> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if fs::is_absent(&error) => return Ok(None),
@@ -447,10 +454,12 @@ fn prepare_plugin_at(
         updating: false,
         unchanged: false,
         binary,
+        archive_sha256: None,
+        risk_confirmed: false,
     })
 }
 
-fn prepare_folder(folder: PathBuf, root: &Path) -> Result<InstallPlugin, String> {
+pub(super) fn prepare_folder(folder: PathBuf, root: &Path) -> Result<InstallPlugin, String> {
     let folder = canonicalize(&folder).map_err(path_problem(&folder))?;
     let plugin = read_localized_manifest(&folder)?;
     prepare_plugin_at(folder, root, None, plugin)
@@ -477,13 +486,20 @@ fn prepare_source(source: PathBuf, root: PathBuf, archive: bool) -> Result<Plugi
     let source = canonicalize(&source).map_err(path_problem(&source))?;
     let items = if archive {
         let bytes = read_bounded_zip(&source)?;
+        let zip_sha256 = {
+            use sha2::{Digest, Sha256};
+            format!("{:x}", Sha256::digest(&bytes))
+        };
         let zip = Archive::open(&bytes).map_err(|_| invalid())?;
         sources::zip_plugins(&zip)?
             .into_iter()
             .map(|prefix| Candidate {
                 folder: folder_label(&source, &prefix),
                 plugin: inspect_zip(&zip, &prefix).and_then(|plugin| {
-                    prepare_plugin_at(source.clone(), &root, Some(prefix), plugin)
+                    let mut prepared =
+                        prepare_plugin_at(source.clone(), &root, Some(prefix), plugin)?;
+                    prepared.archive_sha256 = Some(zip_sha256.clone());
+                    Ok(prepared)
                 }),
             })
             .collect()
@@ -750,7 +766,7 @@ fn place_binary(data: &Path, binary: &Binary, bytes: &[u8]) -> Result<(), String
     fs::create_new(&digest, binary.sha256.as_bytes()).map_err(path_problem(&digest))
 }
 
-fn install(prepared: InstallPlugin) -> Result<PluginOperation, String> {
+pub(super) fn install(prepared: InstallPlugin) -> Result<PluginOperation, String> {
     let InstallPlugin {
         source,
         archive,
@@ -910,6 +926,36 @@ impl App {
         if !self.plugins_enabled() {
             return;
         }
+        let result = match result {
+            Ok(plugin) => {
+                if let Some(risk) = risks::match_prepared(&plugin) {
+                    if risk.action == risks::RiskAction::Block {
+                        self.show_risk_blocked_install(&plugin.name, &risk.reason);
+                        if self.plugin_update_confirming(&plugin.id) {
+                            self.next_plugin_update();
+                        }
+                        return;
+                    }
+                    if !plugin.risk_confirmed {
+                        let name = plugin.name.clone();
+                        let sequenced = self.plugin_update_confirming(&plugin.id);
+                        let shown = self.show_risk_warning_dialog(
+                            &name,
+                            &risk.reason,
+                            true,
+                            sequenced,
+                            RiskProceed::InstallPrepared(Box::new(plugin)),
+                        );
+                        if sequenced && !shown {
+                            self.next_plugin_update();
+                        }
+                        return;
+                    }
+                }
+                Ok(plugin)
+            }
+            err => err,
+        };
         match result {
             Ok(plugin) if plugin.unchanged => self.keep_unchanged_plugin(plugin),
             Ok(plugin)
@@ -1049,6 +1095,13 @@ impl App {
     }
 
     pub(in crate::app) fn install_plugin(&mut self, prepared: InstallPlugin) {
+        if let Some(risk) = risks::match_prepared(&prepared)
+            && risk.action == risks::RiskAction::Block
+        {
+            self.show_risk_blocked_install(&prepared.name, &risk.reason);
+            self.plugin_update_installed(Some(&prepared.id));
+            return;
+        }
         self.plugin_update_installing(&prepared.id);
         if prepared.old.is_some() && self.keep_editing_pages_anywhere(Some(&prepared.id)) {
             self.plugin_update_installed(Some(&prepared.id));
@@ -1276,15 +1329,30 @@ impl App {
                 if moved && !self.development_plugin_has(&id) {
                     self.forget_all_plugin_secrets(&id);
                 }
+                let official_tools = !replaced_locally
+                    && official::is_official(&id)
+                    && source.as_ref().is_some_and(official::is_ours);
+                if moved && official_tools && self.config.plugins_active.remove(&id).is_some() {
+                    self.save_config();
+                    self.refresh_plugins();
+                }
+                let active_full = self.config.plugins_active.get(&id) == Some(&true);
                 let carry_id = id.clone();
                 let carry_version = version.clone();
                 let carry_permissions = permissions.clone();
                 self.update_state(move |state| {
-                    if moved || replaced_locally {
+                    if moved && official_tools {
+                        // 从官方市场安装的官方语言插件立即可提供工具，首次完整开启时仍须确认。
+                        state.approve_plugin(&carry_id, &carry_version, &carry_permissions);
+                    } else if moved || replaced_locally {
                         state.forget_plugin_approval(&carry_id);
-                    } else {
-                        // 同源更新沿用原有批准，已开启的插件不因此关闭；新声明的权限记为等待允许。
-                        state.carry_plugin_approval(&carry_id, &carry_version, &carry_permissions);
+                    } else if state
+                        .carry_plugin_approval(&carry_id, &carry_version, &carry_permissions)
+                        .is_none()
+                        && official_tools
+                        && !active_full
+                    {
+                        state.approve_plugin(&carry_id, &carry_version, &carry_permissions);
                     }
                     match source {
                         Some(source) => {
@@ -1369,7 +1437,13 @@ impl App {
                         .shared
                         .request(crate::winc::Request::PluginGrantsChanged(self.link.key));
                     self.forget_plugin_update(&id);
-                    self.config.plugins_active.remove(&id);
+                    // 官方插件记为关闭，不再自动安装。
+                    if official::is_official(&id) {
+                        self.forget_used_plugin(&id);
+                        self.config.plugins_active.insert(id.clone(), false);
+                    } else {
+                        self.config.plugins_active.remove(&id);
+                    }
                     self.forget_all_plugin_secrets(&id);
                     self.save_config();
                 }
@@ -1378,8 +1452,9 @@ impl App {
             Ok(PluginOperation::Created(result)) => self.new_plugin_created(result),
             Ok(_) => {}
             Err(error) => {
-                self.notify(NoticeKind::Error, error);
-                self.plugin_update_installed(None);
+                if !self.plugin_install_failed(vec![error], false) {
+                    self.plugin_update_installed(None);
+                }
             }
         }
         if let Some(proxy) = &self.link.proxy {

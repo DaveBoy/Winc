@@ -15,6 +15,32 @@ use super::branch::{Then, local_name};
 use crate::app::NoticeKind;
 use crate::app::{AlertButton, App, UserEvent};
 
+/// 远端目录去掉主机标记后的纯目录名（根目录返回 `/`）；本机路径返回 `None`。
+pub(crate) fn remote_folder_name(root: &Path) -> Option<String> {
+    let loc = winc_backend::locate(root)?;
+    Some(
+        loc.path
+            .rsplit(|&b| b == b'/')
+            .find(|s| !s.is_empty())
+            .map_or_else(
+                || "/".to_owned(),
+                |s| String::from_utf8_lossy(s).into_owned(),
+            ),
+    )
+}
+
+/// 远端目录在侧栏项目名后的简短类型标记（`[SSH]`、`[WSL]`、`[Docker]`）；本机路径返回 `None`。
+pub(crate) fn remote_kind_tag(root: &Path) -> Option<&'static str> {
+    let target = winc_backend::locate(root)?.target;
+    if target.distro().is_some() {
+        Some("[WSL]")
+    } else if target.container().is_some() {
+        Some("[Docker]")
+    } else {
+        Some("[SSH]")
+    }
+}
+
 /// 返回工作树路径的显示文本。
 pub(crate) fn worktree_display_path(path: &Path, root: Option<&Path>) -> String {
     winc_editor::display_path(path, root)
@@ -148,7 +174,8 @@ impl App {
     }
 
     /// 上下文栏上的项目名：打开的目录就是附属工作树时写它所属的仓库，同一个仓库的工作树之间切换时
-    /// 不变。打开的目录里有多个仓库时项目就是这个目录。没有打开目录时为 `None`。
+    /// 不变。打开的目录里有多个仓库时项目就是这个目录。远端目录只写纯目录名（完整主机名已在状态栏
+    /// 左侧胶囊和窗口标题中展示），避免截断并挤占文件树工具栏。没有打开目录时为 `None`。
     pub(crate) fn project_name(&self) -> Option<String> {
         let folder = self.editor.workspace.as_ref()?;
         if let Some(alias) = self
@@ -160,7 +187,10 @@ impl App {
         let main = (self.editor.root() == self.git.root.as_deref())
             .then(|| self.git.main_worktree())
             .flatten();
-        Some(main.map_or_else(|| folder.name.clone(), worktree_name))
+        Some(main.map_or_else(
+            || remote_folder_name(&folder.root).unwrap_or_else(|| folder.name.clone()),
+            worktree_name,
+        ))
     }
 
     /// 打开第 `i` 个工作树：`new_window` 时在新窗口（已经开着就切到那个窗口），否则在当前窗口
@@ -494,6 +524,13 @@ impl App {
             | Then::History(_)
             | Then::Warn(_)
             | Then::RenamedBranch(..) => return,
+            Then::ResolvedConflicts(root, docs) => {
+                self.sync_resolved_conflict_docs(&docs);
+                if self.git.root.as_deref() != Some(root.as_path()) {
+                    self.git_read_summaries();
+                    return;
+                }
+            }
             Then::Refresh => {}
             Then::Open(path, true) => self.open_in_new_window(&path),
             Then::Open(path, false) => return self.switch_folder(&path),
@@ -668,9 +705,8 @@ impl App {
             return;
         }
         // 远端主机上的目录留给下面的 `git worktree remove --force` 删除。
-        if !winc_backend::is_remote(path)
-            && let Err(e) = (self.trash)(path)
-        {
+        let remote = winc_backend::is_remote(path);
+        if !remote && let Err(e) = (self.trash)(path) {
             let error = e.to_string();
             self.notify(
                 NoticeKind::Error,
@@ -685,7 +721,13 @@ impl App {
                 root,
                 &["worktree", "remove", "--force", "--end-of-options", &target],
             )
-            .map_err(|e| t!("git-worktree-remove-record-failed", error = e))?;
+            .map_err(|e| {
+                if remote {
+                    e
+                } else {
+                    t!("git-worktree-remove-record-failed", error = e)
+                }
+            })?;
             let Some(branch) = branch else {
                 return Ok((String::new(), Then::Refresh));
             };
@@ -696,8 +738,15 @@ impl App {
                 }
                 Err(e) => {
                     let b = branch.as_str();
-                    let error = t!("git-worktree-branch-delete-failed", branch = b, error = e);
-                    Err(error)
+                    Err(if remote {
+                        t!(
+                            "git-worktree-branch-delete-failed-remote",
+                            branch = b,
+                            error = e
+                        )
+                    } else {
+                        t!("git-worktree-branch-delete-failed", branch = b, error = e)
+                    })
                 }
             }
         });

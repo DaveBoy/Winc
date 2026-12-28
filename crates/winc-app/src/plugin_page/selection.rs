@@ -57,20 +57,20 @@ impl PageRow {
                 let font = rich_font(size, lines.mono, lines.style(run.span)?);
                 Some(run.start + caret(font, run.text, pad + run.x)?)
             }
-            RowKind::Code(lines) => {
-                if pick.strict && (y < size || y >= self.h - size) {
+            RowKind::Code(lines, _) => {
+                if pick.strict && (y < CODE_PAD_Y || y >= self.h - CODE_PAD_Y) {
                     return None;
                 }
-                let i = index(size, code_line(size), lines.len())?;
+                let i = index(CODE_PAD_Y, code_line(size), lines.len())?;
                 let runs = lines.row(i);
                 if runs.is_empty() {
                     return (!pick.strict).then(|| lines.start(i));
                 }
                 let k = runs
-                    .partition_point(|run| size + run.x <= x)
+                    .partition_point(|run| CODE_PAD_X + run.x <= x)
                     .saturating_sub(1);
                 let run = runs.get(k)?;
-                Some(run.start + caret(Font::mono(code_size(size)), &run.text, size + run.x)?)
+                Some(run.start + caret(Font::mono(code_size(size)), &run.text, CODE_PAD_X + run.x)?)
             }
             RowKind::Typeset(row) => pick.typeset(row, x, y),
             _ => None,

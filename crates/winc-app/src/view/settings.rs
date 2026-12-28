@@ -201,18 +201,16 @@ fn draw_search_box(
 /// 绘制分类栏：每项一个图标加名称，行样式与文件树的行相同：当前页铺选中底色，悬停的项铺淡底色。
 fn draw_nav(app: &App, frame: &mut Frame<'_>, layout: &SettingsLayout) {
     for &(page, row) in &layout.pages {
-        // 「语言服务器」「Git」「终端」「调试」「远程」五项随各自的模块淡入淡出（`App::track_modules`），
+        // 「Git」「终端」「远程」随各自的模块、「调试」随终端模块淡入淡出（`App::track_modules`），
         // 高度在布局中按显示比例收放；图标和文字仍按整行的高度居中，不随高度挤压。
         let opacity = match page {
-            SettingsPage::Terminal => app
+            SettingsPage::Terminal | SettingsPage::Debug => app
                 .motion
                 .module_fx
                 .terminal
                 .opacity(app.terminal_enabled()),
             SettingsPage::Git => app.motion.module_fx.git.opacity(app.git_enabled()),
             SettingsPage::Remote => app.motion.module_fx.remote.opacity(app.remote_enabled()),
-            SettingsPage::LanguageServices => app.motion.module_fx.lsp.opacity(app.lsp_enabled()),
-            SettingsPage::Debug => app.motion.module_fx.debug.opacity(app.debug_enabled()),
             _ => 1.0,
         };
         let full = Rect::new(row.x, row.y, row.w, SETTINGS_NAV_ROW);
@@ -451,7 +449,11 @@ fn draw_row(
             .map_or("", |(name, _)| name.as_str()),
         _ => plugin_value.map_or_else(|| row.setting.label(), |value| value.title.as_str()),
     };
-    let indent = if searching && plugin_value.is_some() {
+    let indent = if searching
+        && matches!(
+            row.setting,
+            Setting::PluginValue(.., winc_layout::SettingsPage::Plugins)
+        ) {
         PLUGIN_SETTING_INDENT
     } else {
         0.0
@@ -629,6 +631,7 @@ fn draw_row(
             if matches!(
                 row.setting,
                 Setting::OpenConfig
+                    | Setting::OpenProjectConfig
                     | Setting::DefaultApps
                     | Setting::ExportSettings
                     | Setting::ImportSettings
@@ -637,7 +640,9 @@ fn draw_row(
             ) =>
         {
             let label = match row.setting {
-                Setting::OpenConfig => t!("settings-open-config-button"),
+                Setting::OpenConfig | Setting::OpenProjectConfig => {
+                    t!("settings-open-config-button")
+                }
                 Setting::DefaultApps => t!("settings-default-apps-button"),
                 Setting::ExportSettings => t!("settings-export-button"),
                 Setting::ImportSettings => t!("settings-import-button"),
@@ -669,10 +674,7 @@ fn draw_row(
             }
             None
         }
-        SettingControl::Stepper => {
-            draw_stepper(app, frame, row, clip);
-            None
-        }
+        SettingControl::Stepper => draw_stepper(app, frame, row, clip),
         SettingControl::Themes => {
             draw_mode(app, frame, row, clip);
             None
@@ -797,7 +799,7 @@ fn draw_reset(
     }
     let p = &*app.palette;
     let hovered = app.settings.hover == Some(SettingsPart::Reset(setting));
-    let focused = matches!(setting, Setting::PluginValue(plugin, index, kind)
+    let focused = matches!(setting, Setting::PluginValue(plugin, index, kind, SettingsPage::Plugins)
         if app.settings.keyboard && app.focus == Focus::Settings
             && app.settings.selected == Setting::PluginReset(plugin, index, kind));
     let color = if hovered || focused {
@@ -1024,6 +1026,10 @@ fn draw_field(app: &mut App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect
         .unwrap_or_default()
         .to_owned();
     let latex_auto = app.latex_tool_label();
+    let debug_auto = match row.setting {
+        Setting::DebugAdapter(name) => app.debug_adapter_command(name).to_owned(),
+        _ => String::new(),
+    };
     let (configured, placeholder) = match row.setting {
         Setting::PluginValue(..) | Setting::GithubToken => (
             app.plugin_value_text(row.setting)
@@ -1066,9 +1072,7 @@ fn draw_field(app: &mut App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect
         Setting::LatexPath => (app.config.latex_path.clone(), latex_auto.as_str()),
         Setting::DebugAdapter(name) => (
             app.config.debug_adapters.get(name).cloned(),
-            (winc_lsp::dap::ADAPTERS.iter())
-                .find(|adapter| adapter.name == name)
-                .map_or("", |adapter| adapter.commands[0]),
+            debug_auto.as_str(),
         ),
         Setting::TerminalStartFolder => (
             app.config.terminal_start_folder.clone(),
@@ -1220,9 +1224,16 @@ fn draw_switch(app: &App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect) {
 
 /// 绘制数值步进控件：「− 13 ＋」。
 ///
-/// 按钮平时没有底色，悬停时才有；到达可调范围的上下限时，对应一侧的按钮变淡。
-fn draw_stepper(app: &App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect) {
-    let p = &*app.palette;
+/// 按钮平时没有底色，悬停时才有，到达可调范围的上下限时，对应一侧的按钮变淡。可以直接输入的
+/// 数值悬停时铺底色，正在输入时换成输入框并返回光标矩形。
+fn draw_stepper(
+    app: &mut App,
+    frame: &mut Frame<'_>,
+    row: &SettingRow,
+    clip: Rect,
+) -> Option<Rect> {
+    let palette = std::sync::Arc::clone(&app.palette);
+    let p = &*palette;
     let parts = StepperParts::new(row.control);
     let (value, at_min, at_max) = app.setting_value(row.setting);
 
@@ -1245,6 +1256,19 @@ fn draw_stepper(app: &App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect) 
         }
     }
 
+    if let Some((setting, mut field)) = (app.settings.editing).take_if(|(s, _)| *s == row.setting) {
+        let rect = parts.value;
+        frame.rect_clipped(rect.inset(-1.5, -1.5), RADIUS_ROW + 1.5, p.accent, clip);
+        frame.rect_clipped(rect, RADIUS_ROW, p.editor_bg, clip);
+        let focused = app.focus == Focus::Setting;
+        let caret = draw_bar_field(app, frame, rect.inset(2.0, 0.0), &mut field, "", focused);
+        app.settings.editing = Some((setting, field));
+        return caret;
+    }
+
+    if app.settings.hover == Some(SettingsPart::Field(row.setting)) {
+        frame.rect_clipped(parts.value, RADIUS_ROW, p.hover, clip);
+    }
     let w = frame.measure(Font::ui(app.fonts.ui), &value);
     let x = (parts.value.x + (parts.value.w - w) / 2.0).round();
     caps_label(
@@ -1256,6 +1280,7 @@ fn draw_stepper(app: &App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect) 
         p.text,
         clip,
     );
+    None
 }
 
 /// 绘制「模式」：跟随系统、浅色、深色三段的分段控件，样式与顶栏的视图切换相同——一条底槽，

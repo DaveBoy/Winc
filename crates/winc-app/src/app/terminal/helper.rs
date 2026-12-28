@@ -9,7 +9,7 @@ pub(super) use launch::{
     Integration, Launch, bytes_path, default_shell_applies, environment, launch, os_bytes,
     posix_dir, remote_command_launch,
 };
-use launch::{apply_agent, helper_path, integration_dir, local_cwd};
+use launch::{apply_agent, apply_docker, helper_path, integration_dir, local_cwd};
 #[cfg(all(test, unix))]
 use launch::{remote_launch, windows_launch};
 pub(in crate::app) use launch::{reported_path, terminal_path};
@@ -32,11 +32,10 @@ impl App {
         self.vertical_list_in(card)
     }
 
-    /// 竖向列表中的终端条目区域，顶部留给新建入口。
+    /// 竖向列表中的终端条目区域（纯会话树，顶部不混入「新建终端」行）。
     pub(crate) fn terminal_tab_rows(&self) -> Option<Rect> {
         let list = self.terminal_tab_list()?;
-        let top =
-            (list.y + winc_theme::TREE_ROW + strip::TAB_GAP + strip::LIST_GAP).min(list.bottom());
+        let top = (list.y + strip::TAB_GAP).min(list.bottom());
         Some(Rect::new(list.x, top, list.w, list.bottom() - top))
     }
 
@@ -515,7 +514,11 @@ impl App {
                 .settling
                 .is_some_and(|(_, at)| now >= at + RESIZE_SETTLE);
             if moving || !(changed && quiet || settled) {
-                let at = tab.settling.map_or(now, |(_, at)| at);
+                let at = if moving {
+                    now
+                } else {
+                    tab.settling.map_or(now, |(_, at)| at)
+                };
                 due = earliest(due, Some(at + RESIZE_SETTLE));
                 return;
             }
@@ -631,6 +634,8 @@ impl App {
         let outputs_dir = self.terminal_outputs_dir();
         let open_host = self.open_folder_host();
         let right = self.terminal_right();
+        let docker_vars = self.format.formatter.shell().vars_now();
+        let docker_env = docker_vars.as_deref().map(Vec::as_slice);
         let t = &mut self.terminal;
         // 先拿出来：建标签时要改各栏，最后放回去。
         let Some(owned) = t.client.take() else {
@@ -712,6 +717,7 @@ impl App {
                 });
                 let mut env = environment(base.clone(), prompt, &python, git_editor);
                 apply_agent(&mut env);
+                apply_docker(&mut env, host.as_ref(), docker_env);
                 let spawn = ToHelper::Spawn {
                     tab: id,
                     program: launch.program,
@@ -816,6 +822,9 @@ impl App {
                 {
                     apply_agent(&mut start.env);
                 }
+                let dir = start.entry.working_directory();
+                let host = winc_backend::locate(&dir).map(|at| at.target);
+                apply_docker(&mut start.env, host.as_ref(), docker_env);
                 let id = start.reserved.unwrap_or_else(|| t.reserve_id());
                 let instance = start.instance.unwrap_or_else(|| t.reserve_instance());
                 let spawn = ToHelper::Spawn {
@@ -837,6 +846,9 @@ impl App {
                 tab.instance = instance;
                 tab.slack = slack;
                 tab.name = start.label;
+                tab.set_host_shown(host.is_some() && host != open_host);
+                tab.set_remote_target(host);
+                tab.cwd = os_bytes(dir.as_os_str());
                 tab.run = Some(start.entry);
                 match old {
                     Some((at, old)) => {
@@ -1151,8 +1163,9 @@ impl App {
                         winc_i18n::t!("terminal-start-failed", program = program, error = error)
                     }
                 };
+                self.advance_compound_run(id, 1);
                 // 只是这个终端起不来（shell 不存在等）：说一声，其他标签和新开的终端不受影响。
-                if let Some((index, gone)) = t.remove_terminal(id) {
+                if let Some((index, gone)) = self.terminal.remove_terminal(id) {
                     self.forget_terminal_tab(id);
                     let t = &mut self.terminal;
                     if gone && (t.active > index || t.active >= t.tabs.len()) {

@@ -69,7 +69,7 @@ impl App {
             return;
         };
         if let Some(Widget::Select {
-            kind: SelectKind::Dropdown,
+            kind: SelectKind::Dropdown | SelectKind::Menu,
             options: current,
             ..
         }) = page.widget(id)
@@ -119,6 +119,8 @@ impl App {
                 Err(i) => selected.insert(i, at),
             }
             Json::Array(selected.iter().copied().map(number).collect())
+        } else if *kind == SelectKind::Menu {
+            number(at)
         } else {
             if selected.first() == Some(&at) {
                 return;
@@ -160,8 +162,9 @@ impl App {
             }
             (
                 Widget::Select {
-                    kind: SelectKind::Dropdown,
+                    kind: kind @ (SelectKind::Dropdown | SelectKind::Menu),
                     options,
+                    groups,
                     selected,
                     up,
                     ..
@@ -171,15 +174,21 @@ impl App {
                 if *up {
                     self.overlays.menu_above = Some(menu_above(rect));
                 }
+                let picked = (*kind == SelectKind::Dropdown)
+                    .then(|| selected.first().copied())
+                    .flatten();
                 let target = MenuTarget::PageSelect(
                     doc,
                     id.to_owned(),
                     options.clone(),
-                    selected.first().copied(),
+                    groups.clone(),
+                    picked,
                 );
                 return self.open_button_menu(MenuButton::PageSelect, target, menu_below(rect));
             }
-            (Widget::Select { .. }, HitKind::Option(at)) => return self.choose_option(doc, id, at),
+            (Widget::Select { .. }, HitKind::Option(at, _)) => {
+                return self.choose_option(doc, id, at);
+            }
             (
                 Widget::Slider {
                     scale,
@@ -297,7 +306,7 @@ impl App {
                 self.click_control(doc, &id, HitKind::Play, Rect::default())
             }
             Widget::Select {
-                kind: SelectKind::Dropdown,
+                kind: SelectKind::Dropdown | SelectKind::Menu,
                 ..
             } if activate => {
                 if let Some((rect, _)) = self.hits.plugin_page.iter().find(|(_, hit)| {

@@ -5,8 +5,10 @@ use super::*;
 use crate::app::plugins::code::views::{Paint, Status};
 use crate::app::plugins::pages::DocumentSpec;
 
-/// 选区和查找标记叠在页面图块上的不透明度。
+/// 选区叠在页面图块上的不透明度。
 const MARK_ALPHA: f32 = 0.4;
+/// 纸张的颜色。
+const PAPER: Color = Color::hex(0xffffff);
 
 pub(super) fn draw(
     app: &mut App,
@@ -36,17 +38,24 @@ pub(super) fn draw(
     let clip = area.intersect(clip);
     let scale = frame.scale();
     let p = app.palette.clone();
+    let mut picture = false;
     let state = app.paint_document(
         paint.doc,
         id,
         spec,
         (area, clip, scale),
         |r, item| match item {
-            Paint::Page => {
+            Paint::Page { picture: is } => {
+                picture = is;
+                let paper = if is { p.editor_bg } else { PAPER };
                 frame.rect_clipped(r.inset(-1., -1.), 0., p.border, clip);
-                frame.rect_clipped(r, 0., Color::hex(0xffffff), clip);
+                frame.rect_clipped(r, 0., paper, clip);
             }
             Paint::Pixels(px) => {
+                // 图片的透明部分以白色为底，尚未绘制的部分沿用编辑器底色。
+                if picture {
+                    frame.rect_clipped(r, 0., PAPER, clip);
+                }
                 if (r.w * scale).round() as u32 == px.width
                     && (r.h * scale).round() as u32 == px.height
                 {
@@ -59,10 +68,8 @@ pub(super) fn draw(
                 // 文字在图块像素里，标记用半透明色叠在上面，字形仍可辨认。
                 let color = if selected {
                     p.selection.alpha(MARK_ALPHA)
-                } else if current {
-                    p.search_current.alpha(MARK_ALPHA)
                 } else {
-                    p.search_match.alpha(MARK_ALPHA)
+                    p.search_overlay(current)
                 };
                 frame.rect_clipped(r, 0., color, clip);
             }
@@ -72,23 +79,7 @@ pub(super) fn draw(
         let focused = app.focus == Focus::PageField
             && app.keyboard_page() == Some(paint.doc)
             && !paint.background;
-        app.paint_ink(view, frame, |app, frame, rect, clip, input, cache| {
-            cache.with_view(input, paint.background, |cache, input| {
-                cache.used = false;
-                cache.measure(
-                    app,
-                    frame,
-                    (rect.w - 2. * DIALOG_FIELD_INSET).max(1.),
-                    input,
-                    focused,
-                    Some(true),
-                );
-                if cache.wrapping() {
-                    app.request_redraw();
-                }
-                draw_input(app, frame, (input, cache), "", (rect, clip, clip), focused)
-            })
-        })
+        app.paint_ink(view, frame, (focused, paint.background));
     }
     let (scroll, max, status) = state.unwrap_or((0., 0., Status::Failed));
     if !matches!(status, Status::Ready) {
@@ -99,7 +90,10 @@ pub(super) fn draw(
         } else {
             t!("plugin-view-failed")
         };
-        ui_text(frame, app, clip.x + 8., clip, label, p.text_dim, clip);
+        let w = frame.measure(Font::ui(app.fonts.ui), label);
+        let x = (clip.x + (clip.w - w) * 0.5).max(clip.x + 12.).round();
+        let row = Rect::new(clip.x, clip.y + (clip.h - 24.).max(0.) * 0.42, clip.w, 24.);
+        ui_text(frame, app, x, row, label, p.text_dim, clip);
     }
     if app.preview_page() == Some(paint.doc) {
         app.preview_errors(paint.doc, id, |r, label| {

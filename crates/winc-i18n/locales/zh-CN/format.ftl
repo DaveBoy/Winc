@@ -79,6 +79,8 @@ format-save-step-failed = 未{ $task ->
         [fix] 修复
        *[other] 格式化
     }：{ $error }
+format-organize-note = 使用 { $tool } 整理导入，更改了 { $count } 行
+format-organize-failed = 未整理导入：{ $error }
 format-saved-with-notes = 已保存 { $name }，{ $notes }
 format-note-separator = ，
 format-clean = 格式正确，无需更改
@@ -148,7 +150,7 @@ format-transcript-note = （工作目录：文件所在目录，{ $status }）
 format-tool-error = 「{ $tool }」运行失败（退出码 { $code }）
 format-tool-exited = 「{ $tool }」意外退出
 format-no-output = 「{ $tool }」未返回任何输出
-format-tool-edited-file = 「{ $tool }」直接修改了磁盘上的文件，请把命令中的 { "{file}" } 改为 { "{temp-file}" }
+format-output-unrelated = 「{ $tool }」的输出与原内容不符，未应用结果
 format-temp-file-local-only = 「{ $tool }」的命令使用 { "{temp-file}" }，仅支持本机的文件
 format-temp-file-failed = 无法使用临时文件：{ $error }
 format-output-not-utf8 = 「{ $tool }」的输出不是 UTF-8 文本

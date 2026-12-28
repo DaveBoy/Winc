@@ -9,12 +9,45 @@ use winc_editor::git::Change;
 use super::*;
 use crate::app::NoticeKind;
 use crate::app::git::DiffKind;
+use crate::app::git::diffs::strip_bom;
 use crate::app::input::context_menu::MenuEntry;
+
+/// 要暂存的文件：磁盘上存在的文件，以及要移出暂存区的已删除文件和改名前的路径。
+#[derive(Debug, Default)]
+pub(super) struct StagePaths {
+    pub(super) files: Vec<PathBuf>,
+    pub(super) deleted: Vec<PathBuf>,
+}
+
+impl StagePaths {
+    /// 记录暂存 `entry` 时涉及的路径。
+    pub(super) fn push(&mut self, entry: &Entry) {
+        if entry.unstaged == Some(Change::Deleted) {
+            self.deleted.push(entry.path.clone());
+        } else {
+            self.files.push(entry.path.clone());
+        }
+        self.deleted.extend(entry.unstaged_from().cloned());
+    }
+
+    /// 是否没有任何路径。
+    pub(super) fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.deleted.is_empty()
+    }
+
+    /// 写入仓库 `root` 的暂存区。
+    pub(super) fn stage(&self, git: &Git, root: &Path) -> Result<(), String> {
+        if !self.files.is_empty() {
+            git.stage(root, &self.files)?;
+        }
+        git.stage_deletions(root, &self.deleted)
+    }
+}
 
 /// 写入暂存区的一步操作。
 pub(super) enum StageJob {
     /// 把这些文件的当前状态加入暂存区。
-    Add(Vec<PathBuf>),
+    Add(StagePaths),
     /// 把这些文件移出暂存区。
     Remove(Vec<PathBuf>),
     /// 暂存（`on` 为真）或取消暂存文件 `path` 的一段改动 `hunk`，或者其中的一行 `line`。
@@ -135,7 +168,7 @@ impl App {
         let Some(status) = self.git.status.as_mut() else {
             return;
         };
-        let mut touched = Vec::new();
+        let mut touched = StagePaths::default();
         let mut unresolved = 0;
         for entry in (status.entries.iter_mut()).filter(|e| wanted.contains(&e.path)) {
             let pending = on && entry.unstaged.is_some();
@@ -151,13 +184,13 @@ impl App {
         if touched.is_empty() {
             return;
         }
-        for path in &touched {
+        for path in touched.files.iter().chain(&touched.deleted) {
             self.git.commit.index.remove(path);
         }
         let job = if on {
             StageJob::Add(touched)
         } else {
-            StageJob::Remove(touched)
+            StageJob::Remove(touched.files)
         };
         self.push_staging(job);
     }
@@ -430,8 +463,11 @@ impl App {
         self.git.generation += 1;
         let queue = &mut self.git.commit.staging_queue;
         match (queue.back_mut(), job) {
-            (Some(StageJob::Add(last)), StageJob::Add(more))
-            | (Some(StageJob::Remove(last)), StageJob::Remove(more)) => last.extend(more),
+            (Some(StageJob::Add(last)), StageJob::Add(more)) => {
+                last.files.extend(more.files);
+                last.deleted.extend(more.deleted);
+            }
+            (Some(StageJob::Remove(last)), StageJob::Remove(more)) => last.extend(more),
             (_, job) => queue.push_back(job),
         }
         self.pump_staging();
@@ -450,7 +486,7 @@ impl App {
         let sender = self.git.commit.results.0.clone();
         self.run_git_job(move |git, root| {
             let result = git.and_then(|git| match job {
-                StageJob::Add(paths) => git.stage(root, &paths).map(drop),
+                StageJob::Add(paths) => paths.stage(git, root),
                 StageJob::Remove(paths) => git.unstage(root, &paths),
                 StageJob::Part {
                     path,
@@ -512,14 +548,19 @@ impl App {
             let mut entries = self.git.status.iter().flat_map(|s| &s.entries);
             entries.any(|e| e.path == path && e.staged.is_some() && stages_by_hunk(e))
         };
-        let wanted: Vec<PathBuf> = (self.editor.documents.iter())
-            .filter_map(|d| d.diff.as_deref()?.repo_path.clone())
-            .filter(|path| staged(path))
+        // 差异左侧的文字不含 BOM 时，暂存区中的内容也去掉 BOM。
+        let wanted: Vec<(PathBuf, bool)> = (self.editor.documents.iter())
+            .filter_map(|d| {
+                let view = d.diff.as_deref()?;
+                let bare = view.old.text.chars().next() != Some('\u{feff}');
+                Some((view.repo_path.clone()?, bare))
+            })
+            .filter(|(path, _)| staged(path))
             .collect();
         self.git
             .commit
             .index
-            .retain(|path, _| wanted.contains(path));
+            .retain(|path, _| wanted.iter().any(|(p, _)| p == path));
         if wanted.is_empty() {
             return;
         }
@@ -529,9 +570,16 @@ impl App {
             let Ok(git) = git else {
                 return;
             };
-            for path in wanted {
+            for (path, bare) in wanted {
                 let content = git.index_content(root, &path, &Cancel::default());
-                let text = (content.ok().flatten()).and_then(|bytes| String::from_utf8(bytes).ok());
+                let text = (content.ok().flatten())
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .map(|mut text| {
+                        if bare {
+                            strip_bom(&mut text);
+                        }
+                        text
+                    });
                 let _ = sender.send(Outcome::IndexText(root.to_path_buf(), path, version, text));
             }
         });
@@ -564,19 +612,19 @@ pub(super) fn stages_disk_content(entry: &Entry) -> bool {
 /// 把 `entry` 改写为暂存（`on` 为真）或取消暂存之后的状态，要写入暂存区的路径加到 `touched`。
 ///
 /// 已经处于该状态的文件不动；冲突中的文件不能取消暂存。
-pub(super) fn flip_staged(entry: &mut Entry, on: bool, touched: &mut Vec<PathBuf>) {
+pub(super) fn flip_staged(entry: &mut Entry, on: bool, touched: &mut StagePaths) {
     if on {
         if entry.unstaged.is_none() {
             return;
         }
+        touched.push(entry);
         entry.staged = Some(match (entry.staged, entry.unstaged) {
             (Some(Change::Added), _) | (_, Some(Change::Untracked)) => Change::Added,
             (_, Some(Change::Deleted)) => Change::Deleted,
-            (Some(Change::Renamed), _) => Change::Renamed,
+            _ if entry.from.is_some() => Change::Renamed,
             _ => Change::Modified,
         });
         entry.unstaged = None;
-        touched.push(entry.path.clone());
     } else {
         let Some(staged) = entry.staged.filter(|_| !entry.conflicted()) else {
             return;
@@ -587,9 +635,9 @@ pub(super) fn flip_staged(entry: &mut Entry, on: bool, touched: &mut Vec<PathBuf
             _ => Change::Modified,
         });
         entry.staged = None;
-        touched.push(entry.path.clone());
+        touched.files.push(entry.path.clone());
         // 改名的文件，原来的路径一并移出暂存区。
-        touched.extend(entry.from.clone());
+        touched.files.extend(entry.from.clone());
     }
 }
 
@@ -597,7 +645,11 @@ pub(super) fn flip_staged(entry: &mut Entry, on: bool, touched: &mut Vec<PathBuf
 /// 改动所在的差异，决定它相对哪两份内容。
 ///
 /// 新文件的内容全部取消暂存后移出暂存区，恢复为未跟踪。改名的文件在 `HEAD` 中的版本按改名前的
-/// 路径 `from` 读取，新路径在暂存区中没有内容时，暂存区一侧同样取改名前的版本。
+/// 路径 `from` 读取，新路径在暂存区中没有内容时，暂存区一侧同样取改名前的版本，暂存之后把改名前的
+/// 路径移出暂存区。
+///
+/// 差异视图按右侧的编码解码两侧：右侧有 BOM 时两侧的文字都不含 BOM，这里同样去掉再计算，写入时沿用
+/// 暂存区的 BOM，暂存区中没有内容时沿用磁盘文件的。
 fn write_part(
     git: &Git,
     root: &Path,
@@ -610,23 +662,37 @@ fn write_part(
     let name = winc_editor::display_name(path).into_owned();
     super::picks::refuse_link(path, &name)?;
     let head = git.head_content(root, from.unwrap_or(path), &cancel)?;
-    let index = match (git.index_content(root, path, &cancel)?, from) {
-        (None, Some(from)) => git.index_content(root, from, &cancel)?,
-        (Some(bytes), Some(from)) if bytes.is_empty() => git.index_content(root, from, &cancel)?,
-        (index, _) => index,
-    };
+    let mut index = git.index_content(root, path, &cancel)?;
+    let mut unstaged_from = None;
+    if index.as_ref().is_none_or(Vec::is_empty)
+        && let Some(from) = from
+    {
+        index = git.index_content(root, from, &cancel)?;
+        unstaged_from = index.is_some().then(|| from.to_path_buf());
+    }
     let disk = winc_backend::fs::read(path)
         .map_err(|e| t!("git-read-file-failed", name = &name, error = e.to_string()))?;
     let fresh = head.is_none();
     let text = |bytes: Vec<u8>| {
         String::from_utf8(bytes).map_err(|_| t!("git-stage-partial-not-utf8", name = &name))
     };
-    let (head, disk) = (text(head.unwrap_or_default())?, text(disk)?);
-    let index = match index {
+    let (mut head, mut disk) = (text(head.unwrap_or_default())?, text(disk)?);
+    let mut index = match index {
         Some(bytes) => text(bytes)?,
         None => String::new(),
     };
-    let next = match (kind, on) {
+    let right = if kind == DiffKind::Staged {
+        &index
+    } else {
+        &disk
+    };
+    let mut bom = false;
+    if right.starts_with('\u{feff}') {
+        bom = strip_bom(&mut index) || index.is_empty();
+        strip_bom(&mut head);
+        strip_bom(&mut disk);
+    }
+    let mut next = match (kind, on) {
         (DiffKind::Whole, true) => stage(&head, &index, &disk, indent_heuristic, hunk, line),
         (DiffKind::Whole, false) => unstage(&head, &index, &disk, indent_heuristic, hunk, line),
         (DiffKind::Unstaged, _) => take_hunk(&index, &disk, indent_heuristic, hunk, line),
@@ -638,5 +704,12 @@ fn write_part(
     if next == index {
         return Ok(());
     }
-    git.stage_content(root, path, next.into_bytes())
+    if bom {
+        next.insert(0, '\u{feff}');
+    }
+    git.stage_content(root, path, next.into_bytes())?;
+    match unstaged_from {
+        Some(from) if on => git.stage_deletions(root, &[from]),
+        _ => Ok(()),
+    }
 }

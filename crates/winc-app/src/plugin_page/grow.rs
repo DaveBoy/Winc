@@ -6,7 +6,7 @@
 use super::*;
 
 /// 卡片的内边距上限（逻辑像素），与排版时一致。
-const CARD_PAD: f32 = 12.0;
+const CARD_PAD: f32 = 8.0;
 
 fn is_grower(row: &PageRow) -> bool {
     matches!(row.kind, RowKind::Container { grow: true, .. })

@@ -141,14 +141,16 @@ pub(crate) enum HeaderHit {
     Pane(usize, usize),
     /// 竖向列表里拆分的标签下一个终端的关闭按钮，参数同 `Pane`。
     ClosePane(usize, usize),
+    /// 竖向模式下存在辅助标签时，顶栏中切回终端的一级标签。
+    TerminalTab,
+    /// 右侧窄栏竖向模式下，顶栏左侧展开会话列表的下拉胶囊。
+    TerminalPicker,
     /// 新建标签的「+」。
     New,
     /// 「重新启动」：shell 退出了、或者辅助进程退出了时。
     Restart,
     /// 收起标签栏所在的停靠面板。
     Hide,
-    /// 「+」右边选 shell 的按钮。
-    ShellMenu,
     /// 辅助标签：大纲或结果标签（见 [`crate::app::AuxTab`]）。
     AuxTab(crate::app::AuxTab),
     /// 辅助标签的关闭按钮：大纲放回文件树下方，结果标签关掉。
@@ -157,12 +159,10 @@ pub(crate) enum HeaderHit {
     SearchDialog,
     /// 显示大纲标签时的「全部展开」「全部折叠」。
     OutlineFold,
-    /// 把面板挪到编辑区右边，或者挪回下面；显示辅助标签时把辅助标签整体移到另一个面板。
-    Position,
+    /// 面板和当前终端的「⋯」更多菜单（停靠位置、标签布局、移至编辑器等）。
+    More,
     /// 最大化面板，或者还原（⌘⇧↩）。
     Maximize,
-    /// 把当前终端移到编辑器标签。
-    Editor,
     /// 把编辑器终端移回面板。
     Panel,
     /// 拆分当前的终端（见 `App::split_terminal`）。
@@ -409,12 +409,22 @@ impl TerminalPanel {
         })
     }
 
+    /// 在正在用的一栏的标签 `tabs` 和其余各栏 `groups` 中查找编号为 `id` 的终端（含拆分出的）。
+    fn find_in_groups<'a>(
+        tabs: &'a mut [TermTab],
+        groups: &'a mut [groups::TermGroup],
+        id: u16,
+    ) -> Option<&'a mut TermTab> {
+        let others = groups.iter_mut().map(|group| group.tabs.as_mut_slice());
+        (std::iter::once(tabs).chain(others)).find_map(|tabs| Self::find_tab(tabs, id))
+    }
+
     /// 向编号为 `id` 且仍在运行的终端写出 `bytes`，并按需补发帧额度；已写出时返回 `true`。
     pub(super) fn write_input(&mut self, id: u16, bytes: &[u8]) -> bool {
         let Some(client) = &self.client else {
             return false;
         };
-        let Some(tab) = Self::find_tab(&mut self.tabs, id) else {
+        let Some(tab) = Self::find_in_groups(&mut self.tabs, &mut self.groups, id) else {
             return false;
         };
         if tab.ended.is_some() || bytes.is_empty() {
@@ -568,9 +578,9 @@ fn theme_colors(p: &Palette) -> Theme {
         *slot = rgb(color);
     }
     Theme {
-        fg: rgb(p.syntax_text),
-        bg: rgb(p.editor_bg),
-        cursor: rgb(p.caret),
+        fg: rgb(p.terminal_fg),
+        bg: rgb(p.terminal_bg),
+        cursor: rgb(p.terminal_cursor),
         palette,
     }
 }
@@ -775,10 +785,10 @@ impl App {
             (CloseRequest::Switch(_), None) => {
                 t!("terminal-switch-folder-confirm-many", count = count)
             }
-            (CloseRequest::CloseFolder, Some(name)) => {
+            (CloseRequest::CloseFolder(_), Some(name)) => {
                 t!("terminal-close-folder-confirm-one", name = name)
             }
-            (CloseRequest::CloseFolder, None) => {
+            (CloseRequest::CloseFolder(_), None) => {
                 t!("terminal-close-folder-confirm-many", count = count)
             }
             (_, Some(name)) => t!("terminal-close-window-confirm-one", name = name),
@@ -790,7 +800,7 @@ impl App {
                 t!("terminal-switch-folder-confirm-detail"),
                 t!("terminal-switch-folder-confirm-button"),
             ),
-            CloseRequest::CloseFolder => (
+            CloseRequest::CloseFolder(_) => (
                 t!("terminal-close-folder-confirm-detail"),
                 t!("cmd-close-folder"),
             ),

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::app::plugins::pages::controls::{Caption, HIGH, Scale, SelectKind, Thumbs, Widget};
+use crate::app::plugins::pages::text_mark;
 use crate::icons::Direction;
 use crate::plugin_page::{COMPACT_CHEVRON, COMPACT_GAP, COMPACT_ICON, COMPACT_PAD};
 use crate::view::controls::{popup_text, segment_track};
@@ -127,12 +128,31 @@ pub(super) fn draw(
             }
         }
         Widget::Select {
-            kind: SelectKind::Dropdown,
+            kind: SelectKind::Menu,
+            compact: true,
+            icon: Some(ref icon),
+            ..
+        } => {
+            let hover = hit(app, paint, caption, id, rect, HitKind::Dropdown, None);
+            let open = app.page_menu_open(paint.doc, id);
+            draw_button(frame, &p, rect, clip, hover, open);
+            let ink = if caption.disabled {
+                p.text_dim
+            } else if hover || open {
+                p.text
+            } else {
+                p.text_muted
+            };
+            super::draw_coloured_icon(app, frame, icon, ink, clip, |_| center(rect));
+        }
+        Widget::Select {
+            kind: SelectKind::Dropdown | SelectKind::Menu,
             compact: true,
             ref selected,
             ref options,
             ref icon,
             up,
+            ..
         } => {
             let hover = hit(app, paint, caption, id, rect, HitKind::Dropdown, None);
             let open = app.page_menu_open(paint.doc, id);
@@ -165,7 +185,7 @@ pub(super) fn draw(
             icons::chevron(frame, arrow, COMPACT_CHEVRON, direction, ink, clip);
         }
         Widget::Select {
-            kind: SelectKind::Dropdown,
+            kind: SelectKind::Dropdown | SelectKind::Menu,
             ref selected,
             ref options,
             up,
@@ -218,7 +238,7 @@ pub(super) fn draw(
                     caption,
                     id,
                     slot,
-                    HitKind::Option(i as u16),
+                    HitKind::Option(i as u16, text_mark(option)),
                     None,
                 );
                 let inner = slot.intersect(clip);

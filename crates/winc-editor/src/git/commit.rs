@@ -15,8 +15,10 @@ impl Git {
     ///
     /// # Errors
     ///
-    /// `git` 报错时返回它的说明。
+    /// 某个文件占用了 `paths` 中路径的上级目录位置、且自身不在 `paths` 中时，以及 `git` 报错时返回
+    /// 原因。
     pub fn discard_unstaged(&self, root: &Path, paths: &[PathBuf]) -> Result<(), String> {
+        keep_files_in_the_way(root, paths)?;
         self.restore_worktree(root, None, paths)
     }
 
@@ -59,7 +61,8 @@ impl Git {
     ///
     /// # Errors
     ///
-    /// `git` 报错时返回它的说明。
+    /// 某个文件占用了 `paths` 中路径的上级目录位置、且自身不在 `paths` 中时返回原因，此时不做任何
+    /// 更改；`git` 报错时返回它的说明。
     pub fn rollback(
         &self,
         root: &Path,
@@ -67,12 +70,16 @@ impl Git {
         added: &[PathBuf],
     ) -> Result<(), String> {
         self.require_trust(root)?;
+        keep_files_in_the_way(root, paths)?;
         let cancel = Cancel::default();
         if !added.is_empty() {
+            let sparse = self.sparse(root).then_some("--sparse");
             for batch in path_batches(root, added) {
                 let mut command = self.command(root);
                 command
-                    .args(["rm", "--cached", "--quiet", "--"])
+                    .args(["rm", "--cached", "--quiet"])
+                    .args(sparse)
+                    .arg("--")
                     .args(batch);
                 self.run(&mut command, OPERATION_TIMEOUT, &cancel)?;
             }
@@ -84,6 +91,205 @@ impl Git {
                 command.args(restore).args(batch);
                 self.run(&mut command, OPERATION_TIMEOUT, &cancel)?;
             }
+        }
+        Ok(())
+    }
+
+    /// 将冲突文件 `paths` 整份采用 `side` 一侧的版本，并更新暂存区标记为已解决。
+    ///
+    /// - 目标一侧存在该文件时：检出该侧内容并暂存（`git checkout --ours/--theirs` + `git add`）。
+    /// - 目标一侧为子模块（`160000`）时：将暂存区更新为该侧记录的提交并检出子模块工作区。
+    /// - 目标一侧已删除或不存在该文件（如 `DU` 选当前、`UD` 选传入、`DD`）时：运行 `git rm -f`
+    ///   删除工作区副本并解除未合并状态。
+    /// - 已不在未合并索引阶段中的路径跳过，避免误改其他文件。
+    ///
+    /// # Errors
+    ///
+    /// 仓库不受信任或 `git` 报错时返回说明。
+    pub fn resolve_conflicts(
+        &self,
+        root: &Path,
+        paths: &[PathBuf],
+        side: ConflictSide,
+    ) -> Result<String, String> {
+        self.require_trust(root)?;
+        if paths.is_empty() {
+            return Ok(String::new());
+        }
+        let target_stage = match side {
+            ConflictSide::Ours => b"2",
+            ConflictSide::Theirs => b"3",
+        };
+        let flag = match side {
+            ConflictSide::Ours => "--ours",
+            ConflictSide::Theirs => "--theirs",
+        };
+        let cancel = Cancel::default();
+        let to_path = parse::path_in(root);
+        let mut unmerged = HashSet::new();
+        let mut present = HashSet::new();
+        let mut submodules: HashMap<PathBuf, String> = HashMap::new();
+        for batch in path_batches(root, paths) {
+            let mut command = self.command(root);
+            command
+                .args(["ls-files", "--unmerged", "-z", "--"])
+                .args(batch);
+            let out = self.run(&mut command, STATUS_TIMEOUT, &cancel)?;
+            for record in out.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+                let Some(tab) = record.iter().position(|&b| b == b'\t') else {
+                    continue;
+                };
+                let mut parts = record[..tab].split(|&b| b == b' ');
+                let (Some(mode), Some(oid), Some(stage)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    continue;
+                };
+                let abs = to_path(&record[tab + 1..]);
+                unmerged.insert(abs.clone());
+                if stage == target_stage {
+                    if mode == b"160000" {
+                        submodules.insert(abs, String::from_utf8_lossy(oid).into_owned());
+                    } else {
+                        present.insert(abs);
+                    }
+                }
+            }
+        }
+        let mut checkout = Vec::new();
+        let mut sub_updates = Vec::new();
+        let mut remove = Vec::new();
+        let mut seen = HashSet::new();
+        for path in paths {
+            if !unmerged.contains(path) || !seen.insert(path) {
+                continue;
+            }
+            if present.contains(path) {
+                checkout.push(path.clone());
+            } else if submodules.contains_key(path) {
+                sub_updates.push(path.clone());
+            } else {
+                remove.push(path.clone());
+            }
+        }
+        if !checkout.is_empty() {
+            for batch in path_batches(root, &checkout) {
+                let mut args: Vec<OsString> = ["checkout", flag, "--"].map(OsString::from).into();
+                args.extend(batch);
+                self.operate(root, &args)?;
+            }
+            self.stage(root, &checkout)?;
+        }
+        if !sub_updates.is_empty() {
+            for path in &sub_updates {
+                if let Some(oid) = submodules.get(path) {
+                    let rel = slash_path(root, path)?;
+                    let info = joined_arg(&[
+                        OsStr::new("160000,"),
+                        OsStr::new(oid),
+                        OsStr::new(","),
+                        rel.as_os_str(),
+                    ]);
+                    let args: [OsString; 3] = ["update-index".into(), "--cacheinfo".into(), info];
+                    self.operate(root, &args)?;
+                }
+            }
+            self.update_submodules(root, &sub_updates)?;
+        }
+        if !remove.is_empty() {
+            let sparse = self.sparse(root).then_some("--sparse");
+            for batch in path_batches(root, &remove) {
+                let mut args: Vec<OsString> = ["rm", "-f", "--quiet", "--ignore-unmatch"]
+                    .map(OsString::from)
+                    .into();
+                if let Some(sparse) = sparse {
+                    args.push(OsString::from(sparse));
+                }
+                args.push(OsString::from("--"));
+                args.extend(batch);
+                self.operate(root, &args)?;
+            }
+        }
+        Ok(String::new())
+    }
+
+    /// 仓库 `root` 是否为稀疏检出，且 `git add`、`git rm` 要加 `--sparse` 才处理检出范围之外的文件
+    /// （`git` 2.34 起）。没有稀疏检出的规则文件时不运行 `git`。
+    pub(super) fn sparse(&self, root: &Path) -> bool {
+        let cancel = Cancel::default();
+        git_dir(root).is_some_and(|dir| winc_backend::fs::exists(dir.join("info/sparse-checkout")))
+            && self.require_trust(root).is_ok()
+            && self.turned_on(root, "core.sparseCheckout", &cancel)
+            && self.version(root, &cancel) >= Some((2, 34))
+    }
+
+    /// 在稀疏检出的仓库中暂存 `paths`，含检出范围之外的文件，其余同 [`Git::stage`]。
+    ///
+    /// `git add --sparse` 找不到范围之外已删除的文件，磁盘上没有的文件由 `git update-index` 移出
+    /// 暂存区。因稀疏检出而不在磁盘上的文件没有被删除（`git ls-files --deleted` 不列出），保持
+    /// 暂存区中的内容。
+    pub(super) fn stage_sparse(&self, root: &Path, paths: &[PathBuf]) -> Result<String, String> {
+        let (mut gone, mut present) = (Vec::new(), Vec::new());
+        let found = winc_backend::fs::symlink_metadata_many(paths);
+        for (path, metadata) in paths.iter().cloned().zip(found) {
+            if metadata.is_err_and(|e| winc_backend::fs::is_absent(&e)) {
+                gone.push(path);
+            } else {
+                present.push(path);
+            }
+        }
+        let mut said = String::new();
+        if !gone.is_empty() {
+            for batch in path_batches(root, &gone) {
+                let mut command = self.command(root);
+                command
+                    .args(["ls-files", "--deleted", "-z", "--"])
+                    .args(batch);
+                let deleted = self.run(&mut command, STATUS_TIMEOUT, &Cancel::default())?;
+                if !deleted.is_empty() {
+                    let args = ["update-index", "--force-remove", "-z", "--stdin"];
+                    said = self.operate_fed(root, &args, deleted)?;
+                }
+            }
+        }
+        if !present.is_empty() {
+            for batch in path_batches(root, &present) {
+                let mut args: Vec<OsString> = ["add", "--all", "--sparse", "--"]
+                    .map(OsString::from)
+                    .into();
+                args.extend(batch);
+                said = self.operate(root, &args)?;
+            }
+        }
+        Ok(said)
+    }
+
+    /// 把已删除的文件 `paths` 移出暂存区。原来的路径上已是目录时，其中的文件不随之暂存。磁盘上又有
+    /// 该文件时同 [`Git::stage`]。
+    ///
+    /// # Errors
+    ///
+    /// 路径不在仓库内，或同 [`Git::stage`]。
+    pub fn stage_deletions(&self, root: &Path, paths: &[PathBuf]) -> Result<(), String> {
+        let (mut gone, mut present) = (Vec::new(), Vec::new());
+        let found = winc_backend::fs::symlink_metadata_many(paths);
+        for (path, metadata) in paths.iter().zip(found) {
+            let absent = match metadata {
+                Ok(metadata) => metadata.is_dir(),
+                Err(e) => winc_backend::fs::is_absent(&e),
+            };
+            if absent {
+                gone.push(slash_path(root, path)?);
+            } else {
+                present.push(path.clone());
+            }
+        }
+        if !present.is_empty() {
+            self.stage(root, &present)?;
+        }
+        if !gone.is_empty() {
+            let args = ["update-index", "--force-remove", "-z", "--stdin"];
+            self.operate_fed(root, &args, nul_separated(&gone))?;
         }
         Ok(())
     }
@@ -169,8 +375,12 @@ impl Git {
     /// 仓库不受信任、`git` 报错时返回说明。
     pub fn unstage(&self, root: &Path, paths: &[PathBuf]) -> Result<(), String> {
         self.require_trust(root)?;
+        if paths.is_empty() {
+            return Ok(());
+        }
         let cancel = Cancel::default();
         let born = self.born(root, &cancel);
+        let sparse = (!born && self.sparse(root)).then_some("--sparse");
         for batch in path_batches(root, paths) {
             let mut command = self.command(root);
             if born {
@@ -178,7 +388,10 @@ impl Git {
             } else {
                 // `--force`：暂存的内容与工作区不同（只暂存了一部分）时 `git rm` 默认拒绝。
                 let args = ["rm", "--cached", "--force", "--quiet", "-r"];
-                command.args(args).args(["--ignore-unmatch", "--"]);
+                command
+                    .args(args)
+                    .args(sparse)
+                    .args(["--ignore-unmatch", "--"]);
             }
             command.args(batch);
             self.run(&mut command, OPERATION_TIMEOUT, &cancel)?;
@@ -332,11 +545,17 @@ impl Git {
 
     /// 是否工作区里的文件 `path` 与暂存区中的内容相同；`git` 运行失败时按不同处理。
     pub fn matches_index(&self, root: &Path, path: &Path) -> bool {
+        let Ok(relative) = slash_path(root, path) else {
+            return false;
+        };
         let mut command = self.command(root);
-        command.args(["diff", "--name-only", "--no-ext-diff"]);
-        command.arg("--ignore-submodules=dirty").arg("--").arg(path);
+        command.args(["--literal-pathspecs", "diff", "--quiet", "--no-ext-diff"]);
+        command
+            .arg("--ignore-submodules=dirty")
+            .arg("--")
+            .arg(relative);
         self.run(&mut command, STATUS_TIMEOUT, &Cancel::default())
-            .is_ok_and(|names| names.trim_ascii().is_empty())
+            .is_ok()
     }
 
     /// 把 `content` 登记为文件 `path` 在暂存区中的内容，工作区里的文件不变。
@@ -585,6 +804,31 @@ impl Git {
             Ok(stdout) => String::from_utf8_lossy(&stdout).trim_end().to_owned(),
             Err(_) => String::new(),
         }
+    }
+}
+
+/// 确认仓库 `root` 中恢复 `paths` 不会删除清单以外的文件：某个上级目录位置上是文件或符号链接时，
+/// `git restore` 直接删除它，包括被忽略的文件。按磁盘内容判断，不依赖 `git status` 的列表。
+///
+/// 逐项访问磁盘，应在后台线程调用。
+fn keep_files_in_the_way(root: &Path, paths: &[PathBuf]) -> Result<(), String> {
+    let restored: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    let parents: HashSet<&Path> = (paths.iter())
+        .flat_map(|path| path.ancestors().skip(1))
+        .filter(|at| *at != root && at.starts_with(root) && !restored.contains(at))
+        .collect();
+    let parents: Vec<&Path> = parents.into_iter().collect();
+    let found = winc_backend::fs::symlink_metadata_many(&parents);
+    let blocking = (parents.iter().zip(found))
+        .filter(|(_, info)| info.as_ref().is_ok_and(|info| !info.is_dir()))
+        .map(|(at, _)| *at)
+        .min();
+    match blocking {
+        Some(at) => Err(winc_i18n::t!(
+            "git-restore-occupied",
+            name = crate::display_name(at)
+        )),
+        None => Ok(()),
     }
 }
 

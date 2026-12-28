@@ -271,6 +271,13 @@ impl App {
         self.terminal.tabs.get(index).map(|t| (t.id, pane))
     }
 
+    /// 右键点在终端工具栏的「+」按钮上且存在可选 Shell / SSH 时，弹出 Shell 菜单。
+    pub(super) fn terminal_new_context_target(&mut self, x: f32, y: f32) -> bool {
+        use crate::app::terminal::HeaderHit;
+        winc_layout::hit(self.terminal_hits_at(x, y), x, y) == Some(HeaderHit::New)
+            && self.terminal_menu_shown()
+    }
+
     /// 右键点在终端面板的网格上（标签栏以下）：焦点给终端，弹终端的菜单；返回点着的命令块。
     ///
     /// 程序要了鼠标时右键已经上报给程序了，到不了这里（按着 `⇧` 时才到）。
@@ -284,4 +291,45 @@ impl App {
         self.set_focus(Focus::Terminal);
         Some((self.terminal.tab()?.id, self.terminal_block_under(x, y)))
     }
+}
+
+/// 页面下拉框和预览提供者菜单的 `count` 个选项。
+pub(super) fn page_options(count: usize) -> Vec<MenuEntry> {
+    (0..count)
+        .map(|i| MenuEntry::Item(MenuCommand::PageOption(i), true))
+        .collect()
+}
+
+/// 按分组组织页面下拉框选项：同组归并到同一分组标题下（按首次出现顺序），保留原始选项序号。
+pub(super) fn page_grouped_options(
+    count: usize,
+    groups: Option<&[Option<String>]>,
+) -> Vec<MenuEntry> {
+    let Some(groups) = groups.filter(|g| g.len() == count && g.iter().any(Option::is_some)) else {
+        return page_options(count);
+    };
+    let mut order: Vec<Option<&str>> = Vec::new();
+    let mut buckets: Vec<Vec<usize>> = Vec::new();
+    for (i, group) in groups.iter().enumerate() {
+        let key = group.as_deref().filter(|s| !s.trim().is_empty());
+        if let Some(pos) = order.iter().position(|&k| k == key) {
+            buckets[pos].push(i);
+        } else {
+            order.push(key);
+            buckets.push(vec![i]);
+        }
+    }
+    let mut entries = Vec::with_capacity(count + order.len() * 2);
+    for (at, (group, indices)) in order.into_iter().zip(buckets).enumerate() {
+        if at > 0 {
+            entries.push(MenuEntry::Separator);
+        }
+        if let Some(title) = group {
+            entries.push(MenuEntry::Header(title.to_owned()));
+        }
+        for i in indices {
+            entries.push(MenuEntry::Item(MenuCommand::PageOption(i), true));
+        }
+    }
+    entries
 }

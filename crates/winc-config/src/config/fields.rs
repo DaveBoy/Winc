@@ -145,13 +145,15 @@ macro_rules! path_separator_field {
 }
 
 /// 配置文件中的各节（顶层值为对象的键）和其中的设置，按写出的顺序排列。
-pub(super) const SECTIONS: &[(&str, &[Field])] = &[
+/// 三张表使用静态存储，让解析和补全共用各字段的读写函数。
+pub(super) static SECTIONS: &[(&str, &[Field])] = &[
     ("editor", EDITOR),
     ("ui", UI),
     ("tree", TREE),
     ("markdown", MARKDOWN),
     ("latex", LATEX),
     ("update", UPDATE),
+    ("telemetry", TELEMETRY),
     ("terminal", TERMINAL),
     ("vim", VIM),
     ("git", GIT),
@@ -166,7 +168,7 @@ pub(super) const SECTIONS: &[(&str, &[Field])] = &[
     ("plugins", super::plugins::PLUGINS),
 ];
 
-pub(super) const PROJECT_SECTIONS: &[(&str, &[Field])] = &[
+pub(super) static PROJECT_SECTIONS: &[(&str, &[Field])] = &[
     ("format", FORMAT),
     ("files", FILES),
     ("git", PROJECT_GIT),
@@ -180,7 +182,7 @@ pub(super) fn user_only(key: &str) -> bool {
 }
 
 /// 顶层的单值设置，写在各节之后。
-pub(super) const TOP_LEVEL: &[Field] = &[
+pub(super) static TOP_LEVEL: &[Field] = &[
     Field {
         key: "theme",
         hint: Hint::String,
@@ -316,6 +318,7 @@ const TREE: &[Field] = &[
             config.tree_sort_order = match value.as_str() {
                 Some("name") => Some(TreeSortOrder::Name),
                 Some("modified") => Some(TreeSortOrder::Modified),
+                Some("type") => Some(TreeSortOrder::Type),
                 _ => {
                     problems.push(t!("config-tree-sort-order-invalid", name = name));
                     None
@@ -326,6 +329,7 @@ const TREE: &[Field] = &[
             let value = match config.tree_sort_order? {
                 TreeSortOrder::Name => "name",
                 TreeSortOrder::Modified => "modified",
+                TreeSortOrder::Type => "type",
             };
             Some(Json::String(value.to_owned()))
         },
@@ -417,6 +421,9 @@ const LATEX: &[Field] = &[
 
 /// `update` 一节。
 const UPDATE: &[Field] = &[bool_field!("autoCheck", update_auto_check)];
+
+/// `telemetry` 一节。
+const TELEMETRY: &[Field] = &[bool_field!("enabled", telemetry_enabled)];
 
 /// `vim` 一节。
 const VIM: &[Field] = &[
@@ -1027,7 +1034,7 @@ mod terminal;
 mod window;
 use window::WINDOW;
 pub(super) mod servers;
-pub use servers::set_settings_sections;
+pub use servers::add_settings_sections;
 use servers::{LSP, PROJECT_LSP, string_map};
 
 /// 挪过位置或改名的设置：（旧的节，旧的键，新的节，新的键）。旧的位置仍然读入，写回时只写新的
@@ -1247,6 +1254,7 @@ pub(super) const FORMAT: &[Field] = &[
         write: |config| commands_json(&config.format_commands),
     },
     bool_field!("fixOnSave", fix_on_save),
+    bool_field!("organizeImportsOnSave", organize_imports_on_save),
     Field {
         key: "fixCommands",
         hint: Hint::Object,

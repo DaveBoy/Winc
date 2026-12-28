@@ -69,14 +69,20 @@ impl App {
             ConflictAction::Compare => self.compare_with_disk(id),
             ConflictAction::TakeDisk => self.take_disk_version(id),
             ConflictAction::KeepMine => {
-                if let Some(doc) = self.editor.document_mut(id) {
-                    doc.keep_mine();
-                    self.flash(t!("git-disk-conflict-kept-mine"));
-                }
+                self.keep_mine(id);
+                self.flash(t!("git-disk-conflict-kept-mine"));
             }
         }
         self.set_hover(Hover::None);
         self.request_redraw();
+    }
+
+    /// 保留文档 `id` 未保存的内容，此前开始、尚未读完的磁盘版本不再换上。
+    fn keep_mine(&mut self, id: DocumentId) {
+        self.disk.rereads.reencodes.cancel(&id);
+        if let Some(doc) = self.editor.document_mut(id) {
+            doc.keep_mine();
+        }
     }
 
     /// 打开（或刷新）一个并排差异的标签：左边是磁盘上的版本，右边是未保存的内容。
@@ -166,7 +172,7 @@ impl App {
     ///
     /// 读取和比较在后台进行（大文件需要重新建索引，普通文件需要逐行比较），完成后由
     /// [`App::finish_take_disk_version`] 换上。
-    fn take_disk_version(&mut self, id: DocumentId) {
+    pub(in crate::app) fn take_disk_version(&mut self, id: DocumentId) {
         let Some(take) = self
             .editor
             .document(id)
@@ -285,9 +291,7 @@ impl App {
         choice: OverwriteChoice,
     ) {
         if matches!(choice, OverwriteChoice::Overwrite(_)) {
-            if let Some(doc) = self.editor.document_mut(id) {
-                doc.keep_mine();
-            }
+            self.keep_mine(id);
             self.plugin_command_overwrite_confirmed(id);
         } else {
             self.plugin_command_save_done(id, false);
@@ -306,9 +310,7 @@ impl App {
                 self.compare_with_disk(id);
             }
             OverwriteChoice::Overwrite(as_is) => {
-                if let Some(doc) = self.editor.document_mut(id) {
-                    doc.keep_mine();
-                }
+                self.keep_mine(id);
                 self.save_with(id, as_is);
             }
             OverwriteChoice::Cancel => {}

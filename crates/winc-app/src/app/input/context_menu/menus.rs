@@ -325,6 +325,12 @@ pub fn tree_menu(
     // 空白处的菜单针对整棵树。
     if kind.is_none() {
         menu.push(Item(TreeFilter, true));
+        menu.push(MenuEntry::Submenu(
+            t!("menu-tree-sort-order").to_owned(),
+            (0..winc_config::TreeSortOrder::ALL.len())
+                .map(|i| Item(TreeSortOrder(i), true))
+                .collect(),
+        ));
     }
     menu.push(Separator);
     if kind.is_some() {
@@ -479,6 +485,7 @@ pub(super) fn tab_menu(
         Item(MoveToSplitRight, docs.len() > 1),
         Item(MoveToSplitDown, docs.len() > 1),
         Item(MoveToNewWindow, movable),
+        Item(CopyToNewWindow, movable),
         Item(MoveToOtherWindow, movable && other_window),
         Separator,
         Item(CopyPath, file.copy),
@@ -749,24 +756,29 @@ pub fn commit_file_menu(
 }
 
 /// 返回提交视图里选中了多个文件、右键点在其中一个上时的菜单项：打开（`any_exists`：有还在
-/// 磁盘上的）、暂存、取消暂存、回滚、储藏、复制路径、相对路径和文件名，都作用于选中的各个文件。
-pub fn commit_selection_menu(any_exists: bool) -> Vec<MenuEntry> {
+/// 磁盘上的）、暂存、取消暂存（全部为冲突文件时不显示）、回滚、储藏、复制路径、相对路径和文件名，
+/// 都作用于选中的各个文件。
+pub fn commit_selection_menu(any_exists: bool, all_conflicted: bool) -> Vec<MenuEntry> {
     use MenuCommand::*;
     use MenuEntry::{Item, Separator};
 
-    vec![
-        Item(GitOpenFile, any_exists),
-        Separator,
-        Item(CommitCheck(true), true),
-        Item(CommitCheck(false), true),
-        Separator,
+    let mut menu = vec![Item(GitOpenFile, any_exists), Separator];
+    if !all_conflicted {
+        menu.extend([
+            Item(CommitCheck(true), true),
+            Item(CommitCheck(false), true),
+            Separator,
+        ]);
+    }
+    menu.extend([
         Item(GitRollbackFile, true),
         Item(GitStashFiles, true),
         Separator,
         Item(CopyPath, true),
         Item(CopyRelativePath, true),
         Item(CopyFileName, true),
-    ]
+    ]);
+    menu
 }
 
 /// 返回全局搜索结果里一行的菜单项：打开（目录行没有）；目录、文件行是复制路径、相对路径、文件名和
@@ -1434,6 +1446,8 @@ pub enum MenuEntry {
     Alternate(MenuCommand, bool),
     /// 分隔线。
     Separator,
+    /// 分组标题（不可选中）。
+    Header(String),
     /// 子菜单，参数为标题和子项。
     Submenu(String, Vec<MenuEntry>),
     /// 顶部横排图标网格，每项为一条可用命令。
@@ -1470,7 +1484,7 @@ impl MenuEntry {
                             }
                         }
                     }
-                    MenuEntry::Separator => {}
+                    MenuEntry::Separator | MenuEntry::Header(_) => {}
                 }
             }
             None
@@ -1486,7 +1500,7 @@ impl MenuEntry {
             }
             MenuEntry::Submenu(_, items) => MenuEntry::offers(items, command),
             MenuEntry::Grid(commands) => commands.contains(&command),
-            MenuEntry::Separator => false,
+            MenuEntry::Separator | MenuEntry::Header(_) => false,
         })
     }
 }

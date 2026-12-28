@@ -51,6 +51,8 @@ pub(crate) mod disk;
 pub mod editorconfig;
 mod edits;
 pub mod encoding;
+mod ghost;
+pub use ghost::GhostText;
 mod indentation;
 mod language;
 pub(crate) use language::make_highlighter;
@@ -355,8 +357,12 @@ pub enum Unsupported {
     Image,
     /// xlsx 工作簿：编辑区显示表格（见 `Document::table`）。
     Workbook,
+    /// SQLite 数据库：编辑区以只读表格显示各张数据表（见 `Document::table`）。
+    Sqlite,
     /// docx 文字文档：编辑区显示转换成 Markdown 后排版的阅读视图，由界面读取和转换。
     Docx,
+    /// pptx 演示文稿：编辑区逐页渲染为幻灯片视图（与 [`Unsupported::Pdf`] 共用分页浏览）。
+    Pptx,
     /// EPUB 电子书：与 [`Unsupported::Docx`] 相同，显示转换成 Markdown 后排版的阅读视图。
     Epub,
     /// PDF：编辑区逐页显示，由界面读取和渲染。
@@ -373,6 +379,11 @@ impl Unsupported {
     /// 是否显示转换成 Markdown 后排版的阅读视图（docx、EPUB）。
     pub fn reads_as_markdown(&self) -> bool {
         matches!(self, Unsupported::Docx | Unsupported::Epub)
+    }
+
+    /// 是否逐页渲染为分页阅读视图（PDF、pptx）。
+    pub fn reads_as_pages(&self) -> bool {
+        matches!(self, Unsupported::Pdf | Unsupported::Pptx)
     }
 }
 
@@ -395,7 +406,9 @@ impl std::fmt::Display for Unsupported {
         match self {
             Unsupported::Image => f.write_str(t!("editor-unsupported-image")),
             Unsupported::Workbook => f.write_str(t!("editor-unsupported-workbook")),
+            Unsupported::Sqlite => f.write_str(t!("editor-unsupported-sqlite")),
             Unsupported::Docx => f.write_str(t!("editor-unsupported-docx")),
+            Unsupported::Pptx => f.write_str(t!("editor-unsupported-pptx")),
             Unsupported::Epub => f.write_str(t!("editor-unsupported-epub")),
             Unsupported::Pdf => f.write_str(t!("editor-unsupported-pdf")),
             Unsupported::Binary(size) => {
@@ -603,6 +616,8 @@ pub struct Document {
     pub(crate) plugin_watch: Option<Box<crate::plugin_events::Watch>>,
     /// 语言服务器的内联提示与颜色色块，随修改移动。
     pub(crate) inlays: lsp::Inlays,
+    /// 插件给出的幽灵文本建议。没有时为 `None`。
+    ghost: Option<GhostText>,
     /// 颜色色块已扫描的行及当时的版本号。
     pub(crate) swatch_scan: swatches::SwatchScan,
     /// 运行命令得到的诊断，与语言服务器的状态分开保存。没有时为 `None`。
@@ -651,6 +666,8 @@ pub struct Document {
     pub(crate) import_rule: Option<ImportRule>,
     /// 粘滞滚动上一次向上查找的结果，键为（版本、Tab 宽度）；键不变时下一次直接复用。
     sticky_memo: ScopeMemo,
+    /// 当前窗格里该文档的自动换行覆盖，随 [`Parked`] 按窗格切换；未指定时沿用窗口和语言默认值。
+    pub(crate) word_wrap_override: Option<bool>,
     /// 后台断行需要的设置；`None` 表示当前的断行结果可用或不需要换行。
     pub(crate) wrap_wanted: Option<WrapKey>,
     /// 已交给后台、尚未收到结果的断行设置。
@@ -708,6 +725,63 @@ impl Document {
         Self::from_text(id, "")
     }
 
+    /// 复制一份用于新窗口打开的文档副本，保留当前文本内容、未保存状态、语言、编码与视图位置。
+    ///
+    /// 尚未读取的文件、非文本视图和没有修改的大文件由目标窗口重新打开。
+    /// 无法复制文本或没有可重新打开的路径时返回 `None`。
+    pub fn clone_for_window(&self, id: DocumentId) -> Option<Self> {
+        let mode = self.preview_mode();
+        let text = self.edits_text() || mode == PreviewMode::Preview;
+        if self.pending || !text || (self.is_large() && !self.is_dirty()) {
+            let path = self.path.clone()?;
+            let mut copy = Self::pending(id, path);
+            copy.opened_path = self.opened_path.clone();
+            copy.chosen = self.chosen;
+            copy.pending_as_text = self.pending_as_text;
+            copy.pending_hex = self.pending_hex || self.hex.is_some();
+            copy.pending_new = self.pending_new;
+            copy.selection = self.selection;
+            copy.scroll_line = self.scroll_line;
+            copy.scroll_x = self.scroll_x;
+            if self.language_chosen {
+                copy.choose_language(self.highlighter.language());
+            }
+            return Some(copy);
+        }
+        let mut copy = Self::from_content(id, replaced::snapshot(&self.text)?);
+        copy.path = self.path.clone();
+        copy.opened_path = self.opened_path.clone();
+        copy.untitled_name = self.untitled_name.clone();
+        copy.empty_origin = self.empty_origin;
+        copy.selection = self.selection;
+        copy.scroll_line = self.scroll_line;
+        copy.scroll_x = self.scroll_x;
+        copy.line_ending = self.line_ending;
+        copy.encoding = self.encoding;
+        copy.utf16_bom = self.utf16_bom;
+        copy.chosen = self.chosen;
+        copy.escape_origin = self.escape_origin.clone();
+        copy.detected_indent = self.detected_indent;
+        copy.editorconfig = self.editorconfig.clone();
+        copy.indent_override = self.indent_override;
+        copy.tab_width_override = self.tab_width_override;
+        copy.readonly = !self.text_editable();
+        copy.locked = self.locked;
+        copy.highlighter = Highlighter::new(self.highlighter.language());
+        copy.language_chosen = self.language_chosen;
+        copy.set_preview_mode(mode);
+        copy.preview_locked = self.preview_locked;
+        copy.disk_mtime = self.disk_mtime;
+        copy.source = self.source.clone();
+        copy.disk_len = self.disk_len;
+        copy.conflict = self.conflict;
+        copy.deleted_on_disk = self.deleted_on_disk;
+        if self.is_dirty() {
+            copy.history.mark_unsaved();
+        }
+        Some(copy)
+    }
+
     /// 用给定文本创建没有路径的文档，换行风格取默认值。
     pub fn from_text(id: DocumentId, text: &str) -> Self {
         Self::from_content(id, Content::Rope(Rope::from_str(text)))
@@ -756,6 +830,7 @@ impl Document {
             lsp: None,
             plugin_watch: None,
             inlays: Default::default(),
+            ghost: None,
             swatch_scan: Default::default(),
             run: None,
             inlay_epoch: 0,
@@ -780,6 +855,7 @@ impl Document {
             fold_cache: None,
             import_rule: None,
             sticky_memo: ScopeMemo::default(),
+            word_wrap_override: None,
             wrap_wanted: None,
             wrap_pending: None,
             wrap_cancel: None,
@@ -1391,15 +1467,21 @@ impl Document {
     pub(crate) fn after_change(&mut self, first_offset: usize) {
         let line = self.text.line_of(first_offset);
         self.highlighter.invalidate_from(line);
-        self.finish_change(first_offset, line);
+        self.finish_change(first_offset, line, None);
     }
 
-    fn finish_change(&mut self, first_offset: usize, line: usize) {
+    fn finish_change(
+        &mut self,
+        first_offset: usize,
+        line: usize,
+        inserted: Option<std::ops::Range<usize>>,
+    ) {
         self.plugin_changed();
         self.sticky_memo.edited(self.revision, line);
         self.revision += 1;
         self.note_edit(line, first_offset);
         self.refresh_folds();
+        self.follow_ghost(inserted);
         // 正在预览的 SVG 内容变化（例如文件被外部修改后重新读取）时，按新内容重新绘制。
         if self.picture.is_some() {
             self.picture = Some(PictureState::Loading);

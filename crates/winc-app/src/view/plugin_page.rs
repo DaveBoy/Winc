@@ -3,9 +3,11 @@
 //!
 //! 标签中的页面在进程退出后的说明页和重新启动按钮由编辑区的占位页绘制。
 
+mod canvas;
 mod code_cell;
 mod controls;
 mod document;
+mod item_tree;
 mod media;
 mod rich;
 mod tabs;
@@ -25,15 +27,15 @@ use winc_typeset::{LaidBlock, Memo};
 use super::*;
 use crate::app::Focus;
 use crate::app::plugins::page_input::{HitKind, PageDrop, PageHit};
-use crate::app::plugins::pages::{LinkTarget, PageField, PageState, Reveal, Tone};
+use crate::app::plugins::pages::{IconPixels, LinkTarget, PageField, PageState, Reveal, Tone};
 use crate::plugin_page::{
-    BUTTON_H, CodeLines, LIST_GAP, LIST_MARKER_GAP, LayoutKey, ListItem, PROGRESS_H, PageBars,
-    PageLayout, PageMeasure, PageRow, RowKind, TypesetJob, code_line, code_size, heading_line,
-    heading_size, page_column, page_pad, text_line,
+    BUTTON_H, CODE_PAD_X, CODE_PAD_Y, CodeLines, LIST_GAP, LIST_MARKER_GAP, Labels, LayoutKey,
+    ListItem, PROGRESS_H, PageBars, PageLayout, PageMeasure, PageRow, RowKind, TypesetJob,
+    code_line, code_size, heading_line, heading_size, page_column, page_pad, text_line,
 };
 
 /// 多行输入框显示的最少和最多行数，文字折行后的行数在这个范围内时框随之长高。
-const FIELD_LINES: (usize, usize) = (3, 12);
+const FIELD_LINES: (usize, usize) = (4, 12);
 /// 多行输入框中文字到框上下边缘的距离（逻辑像素）。
 const FIELD_PAD: f32 = 2.0;
 /// 容器内的控件的焦点环可以超出容器绘制范围的距离（逻辑像素）。
@@ -142,10 +144,11 @@ fn draw_failed(
     message: Arc<str>,
     area: Rect,
 ) {
-    let (left, width) = page_column(area, false);
-    let pad = app.plugin_page(doc).map_or(0.0, page_pad);
+    let panel = app.plugin_page(doc).is_some_and(|p| p.panel);
+    let (left, width) = page_column(area, false, panel);
+    let (pad_top, _) = app.plugin_page(doc).map_or((0.0, 0.0), page_pad);
     let message = failure_label(app, frame, doc, message, width);
-    let row = Rect::new(left, area.y + pad, width, 20.0);
+    let row = Rect::new(left, area.y + pad_top, width, 20.0);
     ui_text(
         frame,
         app,
@@ -298,10 +301,7 @@ impl PageMeasure for Measurer<'_, '_> {
         let Some(path) = self.app.page_image_id(self.doc, source) else {
             return (None, false);
         };
-        let slot = self
-            .app
-            .page_image_slots()
-            .and_then(|slots| slots.get(&path));
+        let slot = self.app.page_image_size_slot(self.doc, path);
         self.images.insert(path, source.clone());
         match slot {
             Some(ImageSlot::Ready {
@@ -335,7 +335,7 @@ struct RowPaint {
     doc: DocumentId,
     stamp: (u64, u64, u64, u32),
     controls: crate::app::plugins::pages::controls::Controls,
-    labels: HashMap<u32, HashMap<String, String>>,
+    labels: Labels,
     readouts: HashMap<Arc<str>, (crate::app::plugins::pages::controls::Thumbs, String)>,
     /// 正文列的左边。
     left: f32,
@@ -360,6 +360,10 @@ struct RowPaint {
     background: bool,
     /// 页面的底色。
     base: Color,
+    /// 当前是否正绘制在卡片容器内：其中的多行输入框直接融入卡片，不再重复画内层边框。
+    in_card: bool,
+    /// 页面是否停靠在侧栏、面板等处。这样的页面中，占满正文列的树形列表铺到页面两侧。
+    docked: bool,
     bars: PageBars,
     selecting: bool,
     mark: Option<std::ops::Range<usize>>,
@@ -368,25 +372,41 @@ struct RowPaint {
     hscroll: HashMap<(u64, u16), f32>,
     /// 排好的内容中看得见的项，每个排好的内容借用一次。
     shown: Vec<u32>,
+    /// 本帧延迟到最顶层绘制的悬浮弹层（容器行、锚点纵坐标、所属块的图片映射）。
+    floats: Vec<(PageRow, f32, HashMap<ImageId, MediaSource>)>,
+    /// 当前是否正在绘制悬浮弹层内容。
+    drawing_float: bool,
 }
 
 /// 同一布局的字号固定，截短后保留结果，避免滚动时重复分割字素。
 fn clipped<'a>(
-    labels: &'a mut HashMap<u32, HashMap<String, String>>,
+    labels: &'a mut Labels,
     frame: &mut Frame<'_>,
     text: &'a str,
     size: f32,
     width: f32,
 ) -> &'a str {
+    clipped_with(labels, frame, text, (size, width), false)
+}
+
+/// 与 [`clipped`] 相同，`end` 为真时从末尾截短，否则从中间截短。同一种截法的字号须相同。
+fn clipped_with<'a>(
+    labels: &'a mut Labels,
+    frame: &mut Frame<'_>,
+    text: &'a str,
+    (size, width): (f32, f32),
+    end: bool,
+) -> &'a str {
     if text.is_empty() || frame.measure(Font::ui(size), text) <= width {
         return text;
     }
-    let at_width = labels.entry(width.to_bits()).or_default();
+    let at_width = labels.entry((width.to_bits(), end)).or_default();
     if !at_width.contains_key(text) {
-        at_width.insert(
-            text.to_owned(),
-            ellipsize(frame, text, size, width).into_owned(),
-        );
+        let short = match end {
+            true => truncate_end(frame, text, size, width),
+            false => ellipsize(frame, text, size, width),
+        };
+        at_width.insert(text.to_owned(), short.into_owned());
     }
     &at_width[text]
 }
@@ -470,8 +490,9 @@ fn draw_ready(app: &mut App, frame: &mut Frame<'_>, doc: DocumentId, area: Rect)
         return;
     };
     let (tree, sidebar) = (Arc::clone(tree), page.sidebar || page.section);
-    let (left, width) = page_column(area, tree.wide);
-    let pad = page_pad(page);
+    let docked = page.docked();
+    let (left, width) = page_column(area, tree.wide, page.panel);
+    let (pad_top, pad_bottom) = page_pad(page);
     let mut bars = cached
         .as_mut()
         .map(|old| std::mem::take(&mut old.bars))
@@ -485,6 +506,7 @@ fn draw_ready(app: &mut App, frame: &mut Frame<'_>, doc: DocumentId, area: Rect)
     if !page.controls.patches.is_empty() || !view.picks.is_empty() {
         view.sync_picks(&page.controls.patches);
     }
+    let fold_animating = view.sync_folds(&tree);
     let previous_scroll = page.scroll;
     let mut focus = focused.then(|| page.focus.take()).flatten();
     let mut typing = typing.then(|| page.focus.take()).flatten();
@@ -534,8 +556,19 @@ fn draw_ready(app: &mut App, frame: &mut Frame<'_>, doc: DocumentId, area: Rect)
                     crate::app::plugins::pages::NodeKind::Box { grow: true, .. }
                 )
             })
-            .then(|| (area.h - 2.0 * pad).max(0.0)),
+            .then(|| (area.h - pad_top - pad_bottom).max(0.0)),
     };
+    // 图片的内容只随节点、图片库和配色变化，切回被缓存的标签且位置记录已被释放时也重新登记。
+    let needs_places =
+        !app.has_page_image_places(doc) && tree.roots.iter().any(|node| node.has_images());
+    if needs_places
+        || cached.as_ref().is_none_or(|old| {
+            (old.key.revision, old.key.images, old.key.theme)
+                != (key.revision, key.images, key.theme)
+        })
+    {
+        app.track_page_images(doc, &tree);
+    }
     let mut measure = Measurer {
         doc,
         images: HashMap::new(),
@@ -563,20 +596,26 @@ fn draw_ready(app: &mut App, frame: &mut Frame<'_>, doc: DocumentId, area: Rect)
         if old.edit != view.edit.0 && old.edit + 1 != view.edit.0 {
             unchanged = false;
         }
-        let edited = (old.edit != view.edit.0)
-            .then_some(view.edit.1.as_deref())
-            .flatten();
-        for id in [
-            previous.as_deref(),
-            edited,
-            typing.as_deref(),
-            view.reveal.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
+        if old.edit != view.edit.0
+            || previous.as_deref() != typing.as_deref()
+            || view.reveal.is_some()
         {
-            if let Some((_, room, _, _, _, h)) = measure.wraps.get(id).and_then(|c| c.measured) {
-                unchanged &= measure.field(id, room + 2.0 * DIALOG_FIELD_INSET) == h;
+            let edited = (old.edit != view.edit.0)
+                .then_some(view.edit.1.as_deref())
+                .flatten();
+            for id in [
+                previous.as_deref(),
+                edited,
+                typing.as_deref(),
+                view.reveal.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some((_, room, _, _, _, h)) = measure.wraps.get(id).and_then(|c| c.measured)
+                {
+                    unchanged &= measure.field(id, room + 2.0 * DIALOG_FIELD_INSET) == h;
+                }
             }
         }
     }
@@ -607,7 +646,7 @@ fn draw_ready(app: &mut App, frame: &mut Frame<'_>, doc: DocumentId, area: Rect)
             layout
         }
     };
-    if layout.pending {
+    if layout.pending || fold_animating {
         app.request_redraw();
     }
     layout.pane = pane;
@@ -650,11 +689,11 @@ fn draw_ready(app: &mut App, frame: &mut Frame<'_>, doc: DocumentId, area: Rect)
         typing.as_deref().map(Arc::from)
     };
     app.page_image_layout(&layout, rebuilt);
-    layout.max_scroll = (layout.display_height() + 2.0 * pad - area.h).max(0.0);
+    layout.max_scroll = (layout.display_height() + pad_top + pad_bottom - area.h).max(0.0);
     if key.height.is_some() && layout.max_scroll < 0.01 {
         layout.max_scroll = 0.0;
     }
-    layout.viewport = (area.h, pad);
+    layout.viewport = (area.h, pad_top);
     if rebuilt && !view.anchors.is_empty() && app.page_scrolling(&view) {
         view.anchors.clear();
     }
@@ -695,7 +734,7 @@ fn draw_ready(app: &mut App, frame: &mut Frame<'_>, doc: DocumentId, area: Rect)
                         .get(id)
                         .and_then(|cache| cache.reveal_caret(inputs.get_mut(cache.index)?));
                     page.view.anchors.clear();
-                    layout.reveal(page, id, caret, (area.h, pad));
+                    layout.reveal(page, id, caret, (area.h, pad_top, pad_bottom));
                 }
             }
             controls = std::mem::take(&mut page.controls);
@@ -713,8 +752,8 @@ fn draw_ready(app: &mut App, frame: &mut Frame<'_>, doc: DocumentId, area: Rect)
     let thumb = bars.show(app, None, area, area, scroll, layout.max_scroll);
     // 滚动位置取整到物理像素，触控板的小数位移不使文字逐帧模糊。
     let scroll = (scroll * frame.scale()).round() / frame.scale();
-    let top = area.y + pad - scroll;
-    layout.placement = (left, area.y + pad, frame.scale());
+    let top = area.y + pad_top - scroll;
+    layout.placement = (left, area.y + pad_top, frame.scale());
     let editing_room = typing.as_ref().map_or(0, |_| room.min(reserve));
     let mut paint = RowPaint {
         selecting,
@@ -739,8 +778,12 @@ fn draw_ready(app: &mut App, frame: &mut Frame<'_>, doc: DocumentId, area: Rect)
         editing_room,
         background: background.is_some(),
         base,
+        in_card: false,
+        docked,
         hscroll,
         shown: std::mem::take(&mut layout.shown),
+        floats: Vec::new(),
+        drawing_float: false,
     };
     if layout.too_large {
         ui_text(
@@ -767,6 +810,41 @@ fn draw_ready(app: &mut App, frame: &mut Frame<'_>, doc: DocumentId, area: Rect)
     if let Some((thumb, look)) = thumb {
         draw_thumb(frame, &app.palette, thumb, look);
     }
+    let floats = std::mem::take(&mut paint.floats);
+    if !floats.is_empty() {
+        paint.drawing_float = true;
+        for (mut float_row, anchor_y, float_images) in floats {
+            let max_h = (area.h - 12.0).max(1.0);
+            let avail_h = (anchor_y - area.y - 12.0).clamp(1.0, max_h);
+            let pop_h = float_row.h.min(avail_h);
+            let pop_y = (anchor_y - pop_h - 6.0).max(area.y + 6.0);
+            float_row.h = pop_h;
+            let pop_rect = Rect::new(paint.left + float_row.x, pop_y, float_row.w, pop_h);
+            let hit_start = app.hits.plugin_page.len();
+            draw_card(
+                frame,
+                &app.palette,
+                pop_rect,
+                RADIUS_POPUP,
+                app.palette.popup_bg,
+            );
+            let saved_base = paint.base;
+            let saved_area = paint.area;
+            let saved_ring = paint.ring;
+            paint.base = app.palette.popup_bg;
+            paint.area = area;
+            paint.ring = area;
+            draw_row(app, frame, &mut paint, &float_row, pop_y, &float_images);
+            paint.base = saved_base;
+            paint.area = saved_area;
+            paint.ring = saved_ring;
+            let hit_end = app.hits.plugin_page.len();
+            app.hits
+                .page_popovers
+                .push((pop_rect.intersect(area), hit_start..hit_end));
+        }
+        paint.drawing_float = false;
+    }
     paint.bars.finish();
     layout.bars = paint.bars;
     layout.resident = paint.resident;
@@ -788,7 +866,8 @@ fn draw_ready(app: &mut App, frame: &mut Frame<'_>, doc: DocumentId, area: Rect)
     app.preview.pages.put(layout);
 }
 
-/// 在 `place` 返回的中心坐标处按 16×16 逻辑像素居中绘制着色后的插件图标，图标尚未就绪时返回 `false`。
+/// 在 `place` 返回的中心坐标处按 16×16 逻辑像素居中绘制着色后的插件图标。图标正在后台绘制时只调用
+/// `place`，图标的位置留空。无法绘制时不调用 `place` 并返回 `false`。
 pub(super) fn draw_coloured_icon(
     app: &App,
     frame: &mut Frame<'_>,
@@ -798,10 +877,14 @@ pub(super) fn draw_coloured_icon(
     place: impl FnOnce(&mut Frame<'_>) -> (f32, f32),
 ) -> bool {
     let edge = (16.0 * frame.scale()).round().max(1.0) as u32;
-    let Some(pixels) = icon.coloured(app, edge, ink) else {
+    let pixels = icon.coloured(app, edge, ink);
+    if matches!(pixels, IconPixels::Failed) {
         return false;
-    };
+    }
     let (cx, cy) = place(frame);
+    let IconPixels::Ready(pixels) = pixels else {
+        return true;
+    };
     let scale = 16.0 / pixels.width.max(pixels.height).max(1) as f32;
     let (w, h) = (pixels.width as f32 * scale, pixels.height as f32 * scale);
     let dest = Rect::new(cx - w / 2.0, cy - h / 2.0, w, h);
@@ -828,6 +911,7 @@ fn draw_row(
     }
     match &row.kind {
         RowKind::DocumentView(id, spec) => document::draw(app, frame, paint, id, spec, rect),
+        RowKind::Canvas(id, spec) => canvas::draw(app, frame, paint, id, spec, rect),
         RowKind::Activation(id) => {
             if paint.focused(id) {
                 let ring = rect.inset(-2.0, -2.0);
@@ -843,6 +927,10 @@ fn draw_row(
         RowKind::Container {
             end,
             card,
+            surface,
+            rail,
+            float_above,
+            reveal,
             key,
             pad,
             backdrop,
@@ -850,22 +938,76 @@ fn draw_row(
             click,
             drop,
             selected,
+            hover_reveal,
+            full,
             ..
         } => {
+            if *float_above && !paint.drawing_float {
+                paint.floats.push((row.clone(), y, images.clone()));
+                return;
+            }
+            if *hover_reveal {
+                let shown = region_hovered(app, rect.intersect(area))
+                    || paint
+                        .ring_key()
+                        .is_some_and(|key| container_has_focus(&content.rows, key));
+                if !shown {
+                    push_hit(app, (rect, area), doc, empty_id(), HitKind::Inert);
+                    return;
+                }
+            }
             let base = paint.base;
-            if let Some(selected) = card {
+            let outer_card = paint.in_card;
+            if *float_above {
+                // 悬浮弹层的卡片阴影和底色已在外层通过 draw_card 绘制。
+            } else if let Some(selected) = card {
                 let p = &app.palette;
                 paint.base = base.mix(p.text, if p.dark { 0.05 } else { 0.035 });
-                let border = if *selected { p.accent } else { p.popup_border };
+                let typing_inside = paint
+                    .typing
+                    .as_deref()
+                    .filter(|key| {
+                        paint
+                            .wraps
+                            .get(*key)
+                            .and_then(|c| paint.inputs.get(c.index))
+                            .is_some_and(|input| input.field.is_multiline())
+                    })
+                    .is_some_and(|key| card_has_typing(&content.rows, key));
+                let border = if *selected || typing_inside {
+                    p.accent
+                } else {
+                    p.popup_border
+                };
                 frame.rect_clipped(rect, 8.0, paint.base, area);
-                frame.stroke_rounded(rect, 8.0, cpui_render::StrokeStyle::new(1.0), border, area);
+                frame.stroke_rounded(
+                    rect.inset(0.5, 0.5),
+                    7.5,
+                    cpui_render::StrokeStyle::new(1.0),
+                    border,
+                    area,
+                );
+                paint.in_card = true;
+            } else if *surface {
+                let p = &app.palette;
+                paint.base = base.mix(p.text, if p.dark { 0.05 } else { 0.038 });
+                frame.rect_clipped(rect, 8.0, paint.base, area);
+            } else if *rail {
+                let line = Rect::new(rect.x + 16.0, rect.y + 2.0, 1.0, (rect.h - 4.0).max(0.0));
+                frame.rect(line.intersect(area), app.palette.separator);
             }
-            let radius = if card.is_some() { 8.0 } else { RADIUS_ROW };
+            let radius = if card.is_some() || *surface {
+                8.0
+            } else {
+                RADIUS_ROW
+            };
             if *selected {
                 frame.rect_clipped(rect, radius, app.palette.selected, area);
+                paint.base = super::workspace::panel::over(paint.base, app.palette.selected);
             }
             if click.is_some() && region_hovered(app, rect.intersect(area)) {
                 frame.rect_clipped(rect, radius, app.palette.hover, area);
+                paint.base = super::workspace::panel::over(paint.base, app.palette.hover);
             }
             if let Some((source, (w, h))) = backdrop {
                 let picture = Rect::new(
@@ -883,7 +1025,11 @@ fn draw_row(
                     true,
                 );
             }
-            let track = rect.inset(0.0, *pad);
+            let mut track = rect.inset(0.0, *pad);
+            // 树形列表铺到页面两侧，所在容器的裁剪范围和滚动条随之放宽。
+            if *full && paint.docked {
+                (track.x, track.w) = (area.x, area.w);
+            }
             let max = (content.h - track.h).max(0.0);
             let offset = key
                 .as_ref()
@@ -903,19 +1049,24 @@ fn draw_row(
                 .unwrap_or(if *end { max } else { 0.0 });
             let top = track.y - (offset * frame.scale()).round() / frame.scale();
             let clip = track.intersect(area);
+            let animating = *reveal < 1.0;
             // 内容在起点或终点时，该侧之外没有被滚走的行，可以让焦点环向外多画一圈。
             let (above, below) = (offset <= 0.0, offset >= max);
             let bleed = |on: bool| if on { FOCUS_BLEED } else { 0.0 };
-            let ring = Rect::new(
-                clip.x - FOCUS_BLEED,
-                clip.y - bleed(above),
-                clip.w + 2.0 * FOCUS_BLEED,
-                clip.h + bleed(above) + bleed(below),
-            )
-            .intersect(paint.ring);
+            let ring = if animating {
+                rect.intersect(area)
+            } else {
+                Rect::new(
+                    clip.x - FOCUS_BLEED,
+                    clip.y - bleed(above),
+                    clip.w + 2.0 * FOCUS_BLEED,
+                    clip.h + bleed(above) + bleed(below),
+                )
+                .intersect(paint.ring)
+            };
             let outer = std::mem::replace(&mut paint.ring, ring);
             paint.area = clip;
-            frame.within(ring, |frame| {
+            let draw_children = |app: &mut App, frame: &mut Frame<'_>, paint: &mut RowPaint| {
                 content.visible(clip.y - top, clip.bottom() - top, |child| {
                     draw_row(app, frame, paint, child, top + child.y, images);
                 });
@@ -927,12 +1078,23 @@ fn draw_row(
                 {
                     draw_thumb(frame, &app.palette, thumb, look);
                 }
+            };
+            frame.within(ring, |frame| {
+                if animating {
+                    let opacity = (0.35 + 0.65 * *reveal).clamp(0.0, 1.0);
+                    frame.with_opacity(opacity, |frame| draw_children(app, frame, paint));
+                } else {
+                    draw_children(app, frame, paint);
+                }
             });
             paint.area = area;
             paint.ring = outer;
             paint.base = base;
+            paint.in_card = outer_card;
             if let Some(id) = click {
                 push_hit(app, (rect, area), doc, Arc::clone(id), HitKind::Region);
+            } else if *hover_reveal {
+                push_hit(app, (rect, area), doc, empty_id(), HitKind::Inert);
             }
             if let Some(id) = drop {
                 push_drop(app, (rect, area), doc, Arc::clone(id));
@@ -941,7 +1103,6 @@ fn draw_row(
         RowKind::Heading(lines) => {
             let font = Font::ui(heading_size(size)).bold();
             draw_lines(
-                app,
                 frame,
                 (lines.iter().map(|(_, text)| text), font, heading_line(size)),
                 (x, y),
@@ -982,12 +1143,13 @@ fn draw_row(
         RowKind::Anim(key, anim, width, scale) => {
             media::animation(app, frame, paint, (key, anim), rect, (*width, *scale))
         }
-        RowKind::Code(runs) => draw_code(app, frame, paint, runs, rect, clip),
+        RowKind::Code(runs, action) => {
+            draw_code(app, frame, paint, runs, action.as_ref(), rect, clip)
+        }
         RowKind::Link { lines, key, target } => {
             let accent = app.palette.accent;
             let font = Font::ui(size);
             draw_lines(
-                app,
                 frame,
                 (lines.iter().map(|(_, text)| text), font, text_line(size)),
                 (x, y),
@@ -1007,62 +1169,180 @@ fn draw_row(
             permille,
             caption,
             tone,
+            spinner,
+            bleed,
         } => {
+            if *spinner {
+                static SPIN_EPOCH: std::sync::OnceLock<std::time::Instant> =
+                    std::sync::OnceLock::new();
+                let turn = SPIN_EPOCH
+                    .get_or_init(std::time::Instant::now)
+                    .elapsed()
+                    .as_secs_f32()
+                    / 0.78;
+                let ink = tone.map_or(app.palette.text_muted, |tone| tone_color(app, tone));
+                icons::spinner(frame, center(rect), 5.2, turn, ink, clip);
+                app.request_redraw();
+                return;
+            }
             let font = Font::ui(size);
             draw_lines(
-                app,
                 frame,
                 (caption.iter().map(|(_, text)| text), font, text_line(size)),
                 (x, y),
                 color,
                 clip,
             );
-            let track = Rect::new(x, y + row.h - PROGRESS_H, row.w, PROGRESS_H);
+            let thin = permille.is_none() && caption.iter().next().is_none();
             let p = &app.palette;
-            frame.rect_clipped(track, PROGRESS_H / 2.0, p.switch_off, area);
-            let filled = (track.w * f32::from(*permille) / 1000.0).round();
-            if filled > 0.0 {
-                let bar = Rect::new(track.x, track.y, filled, track.h);
-                let fill = tone.map_or(p.accent, |tone| tone_color(app, tone));
-                frame.rect_clipped(bar, PROGRESS_H / 2.0, fill, area);
+            let fill = tone.map_or(p.accent, |tone| tone_color(app, tone));
+            let (left, span_w) = if thin && *bleed && !paint.in_card {
+                (area.x, area.w)
+            } else {
+                (x, row.w)
+            };
+            let (track, bar_rect, radius) = if thin {
+                let top = y.round();
+                let rule = Rect::new(left, top, span_w, 1.0);
+                frame.rect(rule.intersect(area), p.separator);
+                let band = Rect::new(left, top, span_w, 2.0);
+                (band, band, 1.0)
+            } else {
+                let track = Rect::new(x, y + row.h - PROGRESS_H, row.w, PROGRESS_H);
+                let radius = PROGRESS_H / 2.0;
+                frame.rect_clipped(track, radius, p.switch_off, area);
+                (track, track, radius)
+            };
+            match permille {
+                Some(permille) => {
+                    let filled = (track.w * f32::from(*permille) / 1000.0).round();
+                    if filled > 0.0 {
+                        let bar = Rect::new(track.x, track.y, filled, track.h);
+                        frame.rect_clipped(bar, radius, fill, area);
+                    }
+                }
+                None => {
+                    draw_indeterminate_bar(app, frame, bar_rect, radius, fill, area);
+                }
             }
         }
         RowKind::Button {
             id,
             text,
             primary,
+            subtle,
+            chip,
+            dismiss,
             disabled,
             tip,
             icon,
             compact,
         } => {
-            let rect = Rect::new(x, y, row.w, BUTTON_H);
+            let rect = Rect::new(x, y, row.w, row.h);
             let at = app.hits.plugin_page.len();
             let hovered = !disabled && app.pointer.hover == Hover::PluginPage(at);
-            let role = match primary {
-                true => ButtonRole::Primary,
-                false => ButtonRole::Normal,
-            };
-            let (fill, ink) = action_colours(&app.palette, role, !disabled, hovered);
             let button_clip = rect.intersect(area);
-            let drawn = icon.as_ref().is_some_and(|icon| {
-                draw_coloured_icon(app, frame, icon, ink, button_clip, |frame| {
-                    frame.rect_clipped(rect, RADIUS_ROW, fill, area);
-                    let (cx, cy) = center(rect);
-                    let mut left = cx - 8.0;
-                    if !compact {
-                        let room = (rect.w - 2.0 * DIALOG_BUTTON_PAD - 22.0).max(0.0);
-                        let label = clipped(&mut paint.labels, frame, text, size, room);
-                        left = (cx - (frame.measure(Font::ui(size), label) + 22.0) / 2.0).round();
-                        ui_text(frame, app, left + 22.0, rect, label, ink, button_clip);
+            if *chip {
+                let p = &app.palette;
+                let fill = if hovered {
+                    p.hover
+                } else {
+                    p.text.alpha(if p.dark { 0.06 } else { 0.045 })
+                };
+                frame.rect_clipped(rect, RADIUS_ROW, fill, area);
+                frame.stroke_rounded(
+                    rect.inset(0.5, 0.5),
+                    RADIUS_ROW - 0.5,
+                    cpui_render::StrokeStyle::new(1.0),
+                    p.separator,
+                    area,
+                );
+                let ink = if *disabled {
+                    p.text_dim
+                } else if hovered {
+                    p.text
+                } else {
+                    p.text_muted
+                };
+                let small = (size - 1.0).max(10.0);
+                let mut text_x = rect.x + 8.0;
+                if let Some(icon) = icon
+                    && draw_coloured_icon(app, frame, icon, ink, button_clip, |_| {
+                        (rect.x + 13.0, rect.y + rect.h / 2.0)
+                    })
+                {
+                    text_x = rect.x + 24.0;
+                }
+                let pad_r = if *dismiss { 20.0 } else { 8.0 };
+                let room = (rect.right() - pad_r - text_x).max(0.0);
+                let label = clipped(&mut paint.labels, frame, text, small, room);
+                frame.text(
+                    Font::ui(small),
+                    (text_x, ui_baseline(app, rect, small)),
+                    label,
+                    if *disabled { p.text_dim } else { p.text },
+                    button_clip,
+                );
+                if *dismiss {
+                    let close_ink = if hovered { p.text } else { p.text_dim };
+                    icons::close(
+                        frame,
+                        (rect.right() - 10.0, rect.y + rect.h / 2.0),
+                        7.0,
+                        close_ink,
+                        button_clip,
+                    );
+                }
+            } else {
+                let role = match primary {
+                    true => ButtonRole::Primary,
+                    false => ButtonRole::Normal,
+                };
+                let ghost = *subtle && !primary;
+                let (fill, ink) = if ghost {
+                    if *disabled {
+                        (None, app.palette.text_dim)
+                    } else if hovered {
+                        (Some(app.palette.hover), app.palette.text)
+                    } else {
+                        (None, app.palette.text_muted)
                     }
-                    (left + 8.0, cy)
-                })
-            });
-            if !drawn {
-                let room = (rect.w - 2.0 * DIALOG_BUTTON_PAD).max(0.0);
-                let label = clipped(&mut paint.labels, frame, text, size, room);
-                draw_action_button(app, frame, rect, label, role, !disabled, hovered);
+                } else {
+                    let (fill, ink) = action_colours(&app.palette, role, !disabled, hovered);
+                    (Some(fill), ink)
+                };
+                let pad = if ghost { 8.0 } else { DIALOG_BUTTON_PAD };
+                let drawn = icon.as_ref().is_some_and(|icon| {
+                    draw_coloured_icon(app, frame, icon, ink, button_clip, |frame| {
+                        if let Some(fill) = fill {
+                            frame.rect_clipped(rect, RADIUS_ROW, fill, area);
+                        }
+                        let (cx, cy) = center(rect);
+                        let mut left = cx - 8.0;
+                        if !compact {
+                            let room = (rect.w - 2.0 * pad - 22.0).max(0.0);
+                            let label = clipped(&mut paint.labels, frame, text, size, room);
+                            left =
+                                (cx - (frame.measure(Font::ui(size), label) + 22.0) / 2.0).round();
+                            ui_text(frame, app, left + 22.0, rect, label, ink, button_clip);
+                        }
+                        (left + 8.0, cy)
+                    })
+                });
+                if !drawn {
+                    let room = (rect.w - 2.0 * pad).max(0.0);
+                    let label = clipped(&mut paint.labels, frame, text, size, room);
+                    if ghost {
+                        if let Some(fill) = fill {
+                            frame.rect_clipped(rect, RADIUS_ROW, fill, area);
+                        }
+                        let text_w = frame.measure(Font::ui(size), label);
+                        let text_x = (rect.x + (rect.w - text_w) / 2.0).round();
+                        ui_text(frame, app, text_x, rect, label, ink, button_clip);
+                    } else {
+                        draw_action_button(app, frame, rect, label, role, !disabled, hovered);
+                    }
+                }
             }
             if paint.focused(id) {
                 let ring = rect.inset(-2.0, -2.0);
@@ -1100,13 +1380,16 @@ fn draw_row(
             if let Some(cache) = paint.wraps.get_mut(&**id)
                 && let Some(input) = paint.inputs.get_mut(cache.index)
             {
+                let seamless = input.field.is_multiline() && paint.in_card;
                 if !focused
                     && input.field.is_multiline()
                     && rect.inset(0.0, FIELD_PAD).intersect(area).h <= 0.0
                 {
-                    frame.within(area, |frame| {
-                        field_box(app, frame, rect, app.palette.editor_bg, false, false)
-                    });
+                    if !seamless {
+                        frame.within(area, |frame| {
+                            field_box(app, frame, rect, app.palette.editor_bg, false, false)
+                        });
+                    }
                     return;
                 }
                 let preedit = if focused {
@@ -1124,8 +1407,11 @@ fn draw_row(
                         t!("plugin-page-field-show")
                     };
                     frame.within(area, |frame| {
-                        field_box(app, frame, rect, app.palette.editor_bg, false, false);
-                        let text = rect.inset(DIALOG_FIELD_INSET, 0.0);
+                        if !seamless {
+                            field_box(app, frame, rect, app.palette.editor_bg, false, false);
+                        }
+                        let inset = if seamless { 6.0 } else { DIALOG_FIELD_INSET };
+                        let text = rect.inset(inset, 0.0);
                         ui_text(frame, app, text.x, text, label, app.palette.text_dim, text);
                     });
                     let pane = paint.background.then_some(app.editor.panes.focused);
@@ -1154,6 +1440,7 @@ fn draw_row(
                         placeholder,
                         (rect, area, paint.ring),
                         focused,
+                        seamless,
                     );
                 });
                 paint.room = paint.room.saturating_sub(cache.bytes());
@@ -1162,27 +1449,76 @@ fn draw_row(
             controls::hit(app, paint, caption, id, rect, HitKind::Field(pane), None);
             controls::dim(frame, paint, rect, caption.disabled);
         }
-        RowKind::Separator => {
-            let line = Rect::new(x, y.round(), row.w, 1.0).intersect(area);
+        RowKind::Separator { bleed } => {
+            let (left, span_w) = if *bleed && !paint.in_card {
+                (area.x, area.w)
+            } else {
+                (x, row.w)
+            };
+            let line = Rect::new(left, y.round(), span_w, 1.0).intersect(area);
             frame.rect(line, app.palette.separator);
         }
-        RowKind::TabStrip { key, titles, open } => {
-            tabs::draw_strip(app, frame, paint, (key, titles, *open), rect);
+        RowKind::Tree(id, rows) => item_tree::draw(app, frame, paint, (id, rows), rect),
+        RowKind::TabStrip {
+            key,
+            titles,
+            open,
+            bleed,
+            loading,
+            closable,
+        } => {
+            tabs::draw_strip(
+                app,
+                frame,
+                paint,
+                (key, titles, *open, *bleed, *loading, *closable),
+                rect,
+            );
         }
         RowKind::AccordionHead {
             key,
             index,
+            subtle,
             title,
+            mark,
             open,
             cursor,
         } => tabs::draw_head(
             app,
             frame,
             paint,
-            (key, *index, title, *open, *cursor),
+            (key, (*index, *mark), title, *open, *cursor, *subtle),
             rect,
         ),
     }
+}
+
+/// 绘制平滑往返滑动的不确定加载条，并持续请求下一帧重绘。
+pub(super) fn draw_indeterminate_bar(
+    app: &mut App,
+    frame: &mut Frame<'_>,
+    bar_rect: Rect,
+    radius: f32,
+    fill: Color,
+    area: Rect,
+) {
+    let clip = bar_rect.intersect(area);
+    if clip.w <= 0.0 || clip.h <= 0.0 {
+        return;
+    }
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let t = (EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f32()
+        % 1.2)
+        / 1.2;
+    let eased = 0.5 - 0.5 * (t * std::f32::consts::PI).cos();
+    let span = (bar_rect.w * 0.28).clamp(32.0, 180.0).min(bar_rect.w);
+    let start = bar_rect.x - span + (bar_rect.w + span) * eased;
+    let bar = Rect::new(start, bar_rect.y, span, bar_rect.h);
+    frame.rect_clipped(bar, radius, fill, clip);
+    app.request_redraw();
 }
 
 fn empty_id() -> Arc<str> {
@@ -1209,13 +1545,31 @@ fn push_link(app: &mut App, (rect, area): (Rect, Rect), doc: DocumentId, target:
 
 /// 色调 `tone` 所用的颜色。
 pub(super) fn tone_color(app: &App, tone: Tone) -> Color {
-    let p = &app.palette;
-    match tone {
-        Tone::Info => p.accent,
-        Tone::Success => p.git_added,
-        Tone::Warning => p.warning,
-        Tone::Error => p.error,
-    }
+    tone.color(&app.palette)
+}
+
+/// 容器内是否包含当前键盘聚焦的控件（用于悬停显现容器支持键盘导航）。
+fn container_has_focus(rows: &[PageRow], key: &str) -> bool {
+    rows.iter().any(|row| {
+        row.holds(key)
+            || match &row.kind {
+                RowKind::Container { content, .. } => container_has_focus(&content.rows, key),
+                _ => false,
+            }
+    })
+}
+
+/// 卡片容器内是否直接包含当前正在输入的输入框（不跨越内层卡片）。
+fn card_has_typing(rows: &[PageRow], key: &str) -> bool {
+    rows.iter().any(|row| match &row.kind {
+        RowKind::Input { id, caption, .. } => !caption.disabled && **id == *key,
+        RowKind::Container {
+            card: None,
+            content,
+            ..
+        } => card_has_typing(&content.rows, key),
+        _ => false,
+    })
 }
 
 /// 绘制输入框并更新输入法光标位置。
@@ -1226,16 +1580,20 @@ fn draw_input(
     placeholder: &str,
     (rect, area, ring): (Rect, Rect, Rect),
     focused: bool,
+    seamless: bool,
 ) {
-    frame.within(ring, |frame| {
-        field_box(app, frame, rect, app.palette.editor_bg, focused, false)
-    });
+    if !seamless {
+        frame.within(ring, |frame| {
+            field_box(app, frame, rect, app.palette.editor_bg, focused, false)
+        });
+    }
     let caret = frame.within(area, |frame| {
         if !input.field.is_multiline() {
             let text = rect.inset(DIALOG_FIELD_INSET, 0.0);
             return draw_form_field(app, frame, text, &mut input.field, placeholder, focused);
         }
-        let text = rect.inset(DIALOG_FIELD_INSET, FIELD_PAD);
+        let inset = if seamless { 6.0 } else { DIALOG_FIELD_INSET };
+        let text = rect.inset(inset, FIELD_PAD);
         cache.draw(app, frame, text, input, placeholder, focused)
     });
     if focused {
@@ -1245,34 +1603,86 @@ fn draw_input(
 
 /// 在 `rect` 内绘制代码块：圆角底色和各行着色的等宽文字，裁剪到 `area`。
 fn draw_code(
-    app: &App,
+    app: &mut App,
     frame: &mut Frame<'_>,
     paint: &RowPaint,
     runs: &CodeLines,
+    action: Option<&crate::app::plugins::pages::CodeAction>,
     rect: Rect,
     area: Rect,
 ) {
     let p = &app.palette;
-    // 底色与 Markdown 预览中的代码块相同。
+    // 底色与细边框和卡片体系保持一致。
     let fill = p.text.alpha(if p.dark { 0.05 } else { 0.04 });
     frame.rect_clipped(rect, 6.0, fill, area);
+    frame.stroke_rounded(
+        rect.inset(0.5, 0.5),
+        5.5,
+        cpui_render::StrokeStyle::new(1.0),
+        p.separator,
+        area,
+    );
     let size = app.fonts.ui;
     let (font, line) = (Font::mono(code_size(size)), code_line(size));
     let m = frame.metrics(font);
-    let (x, top) = (rect.x + size, rect.y + size);
-    let skipped = ((area.y - top) / line).floor().max(0.0) as usize;
+    let (x, top) = (rect.x + CODE_PAD_X, rect.y + CODE_PAD_Y);
+    let text_clip = if action.is_some() {
+        Rect::new(rect.x, rect.y, (rect.w - 34.0).max(0.0), rect.h).intersect(area)
+    } else {
+        area
+    };
+    let skipped = ((text_clip.y - top) / line).floor().max(0.0) as usize;
     for (i, runs) in runs.iter().enumerate().skip(skipped) {
         let row = Rect::new(x, top + i as f32 * line, rect.w, line);
-        if row.y >= area.bottom() {
+        if row.y >= text_clip.bottom() {
             break;
         }
         let baseline = super::baseline_in(row, m.ascent, m.descent);
         for run in runs {
             let band = Rect::new(x + run.x, row.y, row.w, line);
-            paint.highlight(frame, (font, &run.text, run.start), band, area, p.selection);
+            paint.highlight(
+                frame,
+                (font, &run.text, run.start),
+                band,
+                text_clip,
+                p.selection,
+            );
             let at = (x + run.x, baseline);
-            frame.text(font, at, &run.text, p.token(run.kind), area);
+            frame.text(font, at, &run.text, p.token(run.kind), text_clip);
         }
+    }
+    if let Some(action) = action {
+        let btn_size = 24.0;
+        let btn_x = rect.right() - btn_size - 6.0;
+        let btn_y = if runs.len() <= 1 {
+            rect.y + ((rect.h - btn_size) / 2.0).round()
+        } else {
+            rect.y + 6.0
+        };
+        let btn = Rect::new(btn_x, btn_y, btn_size, btn_size);
+        let at = app.hits.plugin_page.len();
+        let hovered = app.pointer.hover == Hover::PluginPage(at);
+        let ink = if hovered {
+            app.palette.text
+        } else {
+            app.palette.text_muted
+        };
+        let btn_clip = btn.intersect(area);
+        if hovered {
+            frame.rect_clipped(btn, RADIUS_ROW, app.palette.hover, area);
+        }
+        draw_coloured_icon(app, frame, &action.icon, ink, btn_clip, |_| center(btn));
+        app.hits.plugin_page.push((
+            btn_clip,
+            PageHit {
+                stamp: paint.stamp,
+                doc: paint.doc,
+                id: Arc::clone(&action.id),
+                url: None,
+                kind: HitKind::Button,
+                tip: action.tooltip.clone(),
+            },
+        ));
     }
 }
 
@@ -1295,16 +1705,9 @@ fn draw_list(
         if top + h > area.y {
             let marker = std::iter::once(item.marker.as_str());
             let at = left + indent - LIST_MARKER_GAP - frame.measure(font, &item.marker);
-            draw_lines(
-                app,
-                frame,
-                (marker, font, line),
-                (at, top),
-                p.text_muted,
-                area,
-            );
+            draw_lines(frame, (marker, font, line), (at, top), p.text_muted, area);
             let body = (item.lines.iter().map(|(_, text)| text), font, line);
-            draw_lines(app, frame, body, (left + indent, top), p.text, area);
+            draw_lines(frame, body, (left + indent, top), p.text, area);
         }
         top += h + LIST_GAP;
     }
@@ -1312,13 +1715,13 @@ fn draw_list(
 
 /// 从 (`left`, `y`) 起逐行绘制 `lines`，每行高 `line` 逻辑像素，只绘制与 `area` 相交的行。
 fn draw_lines<'a>(
-    app: &App,
     frame: &mut Frame<'_>,
     (lines, font, line): (impl Iterator<Item = &'a str>, Font, f32),
     (left, y): (f32, f32),
     color: Color,
     area: Rect,
 ) {
+    let m = frame.metrics(font);
     let skipped = ((area.y - y) / line).floor().max(0.0) as usize;
     for (i, text) in lines.enumerate().skip(skipped) {
         let row = Rect::new(left, y + i as f32 * line, area.w, line);
@@ -1326,7 +1729,7 @@ fn draw_lines<'a>(
             break;
         }
         if !text.is_empty() {
-            let baseline = ui_baseline(app, row, font.size);
+            let baseline = super::baseline_in(row, m.ascent, m.descent);
             frame.text(font, (left, baseline), text, color, area);
         }
     }

@@ -163,6 +163,9 @@ impl App {
                 .iter()
                 .map(|h| h.tab.intersect(self.tabs.view)),
         );
+        if l.plugin_toolbar.w > 0.0 {
+            controls.push(l.plugin_toolbar);
+        }
         if self.can_show_preview() {
             controls.push(l.preview);
         }
@@ -286,6 +289,9 @@ impl App {
         // 拖动文件树中的项或标签时没有悬停目标；文件树中高亮的是放置目标目录，而不是鼠标所在的行。
         match self.pointer.drag {
             Drag::Scrollbar { bar, .. } => return Hover::Scrollbar(bar),
+            Drag::MarkdownTocDivider { .. } => {
+                return Hover::MarkdownToc(crate::app::preview::markdown::TocTarget::Divider);
+            }
             Drag::DiffSplit { .. } => return Hover::None,
             _ if self.tree_dragging().is_some()
                 || self.commit_dragging().is_some()
@@ -432,6 +438,48 @@ impl App {
     pub(in crate::app) fn over_editor_text(&self) -> bool {
         let (x, y) = self.pointer.mouse;
         self.active_shows_text() && matches!(self.target_at(x, y), Target::Editor)
+    }
+
+    /// 返回指针处要查询释义的文字、它的起点与基线（逻辑像素）和字号：指针在选区上时为选中的文字，
+    /// 否则为所在的词，中文等连写的文字由系统分词。不在编辑区或终端的文字上时返回 `None`。
+    #[cfg(target_os = "macos")]
+    pub(in crate::app) fn look_up_target(&self) -> Option<(String, (f32, f32), f32)> {
+        // 选区更长时（字符）按词查询，词更长时不查询，不把大段文字交给系统。
+        const LIMIT: usize = 256;
+        if self.settings.open || self.overlays.has_dialog() {
+            return None;
+        }
+        let (x, y) = self.pointer.mouse;
+        let (text, row, size, metrics) = if self.over_editor_text() {
+            let doc = self.editor.active()?;
+            let at = self.pos_under(x, y)?;
+            let picked = Some((doc.selection.from(), doc.selection.to()))
+                .filter(|&(from, to)| (from..to).contains(&at) && to - from <= LIMIT);
+            let (mut from, mut to) =
+                picked.unwrap_or_else(|| winc_core::movement::word_at(doc.text(), at));
+            // 行尾之后的空白处归到行末，不在词上。
+            if !(from..to).contains(&at) || to - from > LIMIT {
+                return None;
+            }
+            if picked.is_none()
+                && let Some(word) =
+                    crate::macos::system_word_at(&doc.text_range(from, to)?, at - from)
+            {
+                (from, to) = (from + word.start, from + word.end);
+            }
+            let (left, top) = self.anchor_point(from)?;
+            let row = cpui_render::Rect::new(left, top, 0.0, self.fonts.line_height);
+            let text = doc.text_range(from, to)?;
+            (text, row, self.fonts.code, &self.metrics.mono)
+        } else if matches!(self.target_at(x, y), Target::Terminal) {
+            let (text, row) = self.terminal_text_under(x, y)?;
+            (text, row, self.fonts.terminal, &self.metrics.terminal)
+        } else {
+            return None;
+        };
+        let baseline = crate::view::baseline_in(row, metrics.ascent, metrics.descent);
+        text.contains(char::is_alphanumeric)
+            .then_some((text, (row.x, baseline), size))
     }
 
     /// 鼠标在 `(x, y)` 时交不交给「未提交的更改」中的段：落在某一段的正文上，上面没有面板、
@@ -810,6 +858,16 @@ impl App {
         if let Some(action) = hit(&self.hits.placeholder, x, y) {
             return Target::Placeholder(action);
         }
+        if let Some((_, range)) = self.hits.page_popover_at(x, y) {
+            if let Some(index) = range.into_iter().find(|&i| {
+                self.hits.plugin_page.get(i).is_some_and(|(rect, _)| {
+                    rect.contains(x, y) && self.page_hit_at(i, (x, y)).is_some()
+                })
+            }) {
+                return Target::PluginPage(index);
+            }
+            return Target::Blocked;
+        }
         if let Some(index) = self
             .hits
             .plugin_page
@@ -994,12 +1052,17 @@ impl App {
         if self.plugins.is_some()
             && let Some(doc) = self.page_at(x, y).or_else(|| self.docked_page_at(x, y))
         {
+            let popover = self.hits.page_popover_at(x, y).map(|(rect, _)| rect);
             let (revision, view, ..) = self.page_hit_stamp(doc);
             return self
                 .preview
                 .pages
                 .bars(doc, revision, view)
-                .find(|b| b.clip.contains(x, y) && x >= b.track.right() - SCROLLBAR_HIT)
+                .find(|b| {
+                    b.clip.contains(x, y)
+                        && x >= b.track.right() - SCROLLBAR_HIT
+                        && popover.is_none_or(|pop| pop.contains(b.clip.x + 1.0, b.clip.y + 1.0))
+                })
                 .map(|b| (b.bar, grab(y, b.thumb.y, b.thumb.h)));
         }
         // 搜索视图的结果列表与文件树占用侧栏中的同一区域，先判断结果列表。

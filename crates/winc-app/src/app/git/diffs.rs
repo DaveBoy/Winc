@@ -24,12 +24,31 @@ pub(super) fn checked_text(
     })
 }
 
+/// 去掉 `text` 开头的 BOM，返回原来是否有 BOM。
+pub(super) fn strip_bom(text: &mut String) -> bool {
+    let bom = text.starts_with('\u{feff}');
+    if bom {
+        text.remove(0);
+    }
+    bom
+}
+
+/// Git 记录符号链接的目标路径，比较时不读取所指文件的内容。
+pub(super) fn worktree_bytes(path: &Path, link: bool) -> std::io::Result<Vec<u8>> {
+    if link {
+        winc_backend::fs::read_link(path).map(|target| target.into_os_string().into_encoded_bytes())
+    } else {
+        winc_backend::fs::read(path)
+    }
+}
+
 /// 读取工作区中的文件 `path` 的文字；文件不存在时为 `None`。
 pub(super) fn optional_worktree_text(
     path: &Path,
     name: &str,
+    link: bool,
 ) -> Result<Option<(String, Encoding)>, String> {
-    match winc_backend::fs::read(path) {
+    match worktree_bytes(path, link) {
         Ok(bytes) => checked_text(&bytes, name, None).map(Some),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(t!(
@@ -159,7 +178,8 @@ pub(super) fn prepare(
     if submodule {
         return prepare_submodule(git, root, path, oid, kind);
     }
-    if entry.is_some_and(|entry| entry.is_dir) || winc_backend::fs::is_dir(path) {
+    let metadata = winc_backend::fs::symlink_metadata(path);
+    if entry.is_some_and(|entry| entry.is_dir) || metadata.as_ref().is_ok_and(|m| m.is_dir()) {
         return Err(t!("git-diff-directory", name = name));
     }
     // 改名的文件左侧取改名前的路径。
@@ -171,7 +191,8 @@ pub(super) fn prepare(
         }
     });
     let old_path = from.map_or(path, PathBuf::as_path);
-    if winc_preview::image::is_image(path) || winc_preview::image::is_image(old_path) {
+    let link = kind != DiffKind::Staged && metadata.is_ok_and(|m| m.is_symlink());
+    if !link && (winc_preview::image::is_image(path) || winc_preview::image::is_image(old_path)) {
         return Ok(prepare_image(git, root, (path, old_path), oid, kind));
     }
     let staged = |target: &Path| {
@@ -187,6 +208,7 @@ pub(super) fn prepare(
 
     // 右侧：文件已在编辑器中打开时使用编辑器中的内容（含未保存的修改），否则读取磁盘；「暂存的
     // 更改」取暂存区中的版本。左侧按右侧的编码解码；右侧不存在（文件已删除）时左侧自行识别编码。
+    let snapshot = snapshot.filter(|_| !link);
     let revision = snapshot.as_ref().map(|s| s.revision);
     let (new, encoding, title, language) = match (kind, snapshot) {
         (DiffKind::Staged, snapshot) => {
@@ -207,7 +229,7 @@ pub(super) fn prepare(
             s.language,
         ),
         (_, None) => {
-            let (text, encoding) = optional_worktree_text(path, &name)?.unzip();
+            let (text, encoding) = optional_worktree_text(path, &name, link)?.unzip();
             let title = if text.is_some() {
                 worktree_title(false)
             } else {
@@ -221,7 +243,7 @@ pub(super) fn prepare(
         .transpose()?;
     let old_title = left_title(kind, oid, old.is_some());
     // 右侧是工作区且文件存在时才可编辑。路径换成文档路径的写法，以便与已打开的标签匹配。
-    let worktree = kind != DiffKind::Staged;
+    let worktree = kind != DiffKind::Staged && !link;
     let editable = (worktree && new.is_some()).then(|| links.document_path(path));
     // 暂存区中的内容没有对应的提交，这一侧不提供逐行追溯。
     let mut left = DiffSide::new(old_title, old.as_deref().unwrap_or(""), None, language)
@@ -257,6 +279,17 @@ fn left_title(kind: DiffKind, oid: Option<&str>, present: bool) -> String {
     }
 }
 
+/// 子模块在差异视图中显示的一行提交号文字。
+pub(super) fn submodule_line(oid: &str) -> String {
+    format!("Subproject commit {oid}\n")
+}
+
+/// 子模块差异的一侧：固定为纯文本只读，没有子模块时标为缺失。
+pub(super) fn submodule_side(title: impl Into<String>, text: Option<&str>) -> DiffSide {
+    DiffSide::new(title, text.unwrap_or(""), None, winc_syntax::detect(""))
+        .with_missing(text.is_none())
+}
+
 /// 子模块差异：比较父仓库中两侧的 gitlink 提交号，各显示一行 `Subproject commit <提交号>`。
 ///
 /// 两侧都不是磁盘文件，右侧只读，不读取快照、逐行追溯或图片。
@@ -276,8 +309,10 @@ fn prepare_submodule(
         DiffKind::Unstaged => (commits.index, commits.worktree),
         DiffKind::Staged => (commits.head, commits.index),
     };
-    let line = |oid: Option<&String>| oid.map(|oid| format!("Subproject commit {oid}\n"));
-    let (old, new) = (line(old.as_ref()), line(new.as_ref()));
+    let (old, new) = (
+        old.as_deref().map(submodule_line),
+        new.as_deref().map(submodule_line),
+    );
     let left_title = left_title(kind, oid, old.is_some());
     let right_title = match (kind, new.is_some()) {
         (DiffKind::Staged, present) => index_title(present).to_owned(),
@@ -285,11 +320,8 @@ fn prepare_submodule(
         (_, false) => t!("git-diff-side-worktree-missing").to_owned(),
     };
     // 两侧内容固定为 `Subproject commit <oid>` 纯文本，不按子模块目录名猜测语法高亮。
-    let language = winc_syntax::detect("");
-    let left = DiffSide::new(left_title, old.as_deref().unwrap_or(""), None, language)
-        .with_missing(old.is_none());
-    let right = DiffSide::new(right_title, new.as_deref().unwrap_or(""), None, language)
-        .with_missing(new.is_none());
+    let left = submodule_side(left_title, old.as_deref());
+    let right = submodule_side(right_title, new.as_deref());
     let mut view = DiffView::new(left, right);
     view.repo_path = Some(path.to_path_buf());
     Ok(view)
@@ -425,8 +457,12 @@ impl App {
         .flatten()
     }
 
-    /// 当前标签是 Git 差异时比较的两份内容；其他标签为 [`DiffKind::Whole`]。
+    /// 当前标签是 Git 差异时比较的两份内容，「未提交的更改」标签中换进来的一段取这一段的，其他
+    /// 标签为 [`DiffKind::Whole`]。
     pub(crate) fn active_diff_kind(&self) -> DiffKind {
+        if let Some(section) = (self.combined_tab()).and_then(|t| t.sections.get(t.inside?)) {
+            return section.kind;
+        }
         let tab = (self.editor.active()).and_then(|d| self.git.diff_tabs.get(&d.id));
         tab.map_or(DiffKind::Whole, |tab| tab.kind)
     }

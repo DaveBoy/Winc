@@ -220,8 +220,12 @@ enum OpenedContent {
     Image(Option<Stamp>),
     /// xlsx 工作簿：只有修改时间，读取另外做。
     Workbook(Option<Stamp>),
+    /// SQLite 数据库：只有修改时间，读取另外做。
+    Sqlite(Option<Stamp>),
     /// docx 文字文档：只有修改时间，读取和转换另外做。
     Docx(Option<Stamp>),
+    /// pptx 演示文稿：只有修改时间，读取和转换另外做。
+    Pptx(Option<Stamp>),
     /// EPUB 电子书：只有修改时间，读取和转换另外做。
     Epub(Option<Stamp>),
     /// PDF：只有修改时间，读取和渲染另外做。
@@ -741,7 +745,9 @@ impl Document {
             Some(
                 Unsupported::Image
                     | Unsupported::Workbook
+                    | Unsupported::Sqlite
                     | Unsupported::Docx
+                    | Unsupported::Pptx
                     | Unsupported::Epub
                     | Unsupported::Pdf
             )
@@ -806,6 +812,27 @@ impl Document {
         }
         match reread.outcome {
             Outcome::Loaded(Ok(loaded)) => {
+                // 透明加密驱动异步回写、备份程序或 `touch` 仅推进了磁盘 mtime 而解码后的文本、编码与
+                // 换行风格完全未变时，只刷新磁盘记录，保留已有的撤销历史、折叠与编辑状态。
+                let loaded_eol = if loaded.text.line_count() <= 1 {
+                    self.editorconfig.end_of_line.unwrap_or(loaded.line_ending)
+                } else {
+                    loaded.line_ending
+                };
+                if self.unsupported.is_none()
+                    && self.encoding == loaded.encoding
+                    && self.utf16_bom == loaded.utf16_bom
+                    && self.line_ending == loaded_eol
+                    && self.escape_origin == loaded.origin
+                    && matches!((&self.text, &loaded.text), (Content::Rope(a), Content::Rope(b)) if a == b)
+                {
+                    self.source = loaded.source;
+                    self.disk_mtime = loaded.mtime;
+                    self.disk_len = loaded.len;
+                    self.deleted_on_disk = false;
+                    self.conflict = false;
+                    return Ok(DiskChange::Unchanged);
+                }
                 self.unsupported = None;
                 self.replace_content(loaded);
                 Ok(DiskChange::Reloaded)
@@ -1177,9 +1204,20 @@ impl Document {
                 document.table = Some(TableView::loading(document.revision));
                 document.disk_mtime = mtime;
             }
+            OpenedContent::Sqlite(mtime) => {
+                document.readonly = true;
+                document.unsupported = Some(Unsupported::Sqlite);
+                document.table = Some(TableView::loading(document.revision));
+                document.disk_mtime = mtime;
+            }
             OpenedContent::Docx(mtime) => {
                 document.readonly = true;
                 document.unsupported = Some(Unsupported::Docx);
+                document.disk_mtime = mtime;
+            }
+            OpenedContent::Pptx(mtime) => {
+                document.readonly = true;
+                document.unsupported = Some(Unsupported::Pptx);
                 document.disk_mtime = mtime;
             }
             OpenedContent::Epub(mtime) => {
@@ -1237,8 +1275,9 @@ impl Document {
 
     /// 把文本整体换成 `text`，换行风格记为 `line_ending`，并重置依赖原文位置的状态。
     ///
-    /// 不改动撤销记录、选区、编码和磁盘信息，由调用方处理。
+    /// 不改动撤销记录、当前窗格的选区、编码和磁盘信息，由调用方处理。
     pub(crate) fn replace_text(&mut self, text: Content, line_ending: LineEnding) {
+        self.parked.replace_text(&self.text, &text);
         self.text = text;
         self.reset_run_text();
         self.reset_lsp_text();

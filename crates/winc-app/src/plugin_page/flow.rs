@@ -10,8 +10,10 @@ use cpui_render::Font;
 use super::code::{code_line, code_runs};
 use super::rich::{TONE_PAD, lay_rich};
 use super::*;
-use crate::app::plugins::pages::{MAX_BOX, NodeKind, Nodes, PageNode, link_key, tabs_key};
-use winc_theme::{DIALOG_BUTTON_PAD, DIALOG_BUTTON_W, DIALOG_FIELD_H};
+use crate::app::plugins::pages::{
+    MAX_BOX, NodeKind, Nodes, PageNode, link_key, tab_title, tabs_key, title_mark,
+};
+use winc_theme::{DIALOG_BUTTON_PAD, DIALOG_BUTTON_W};
 
 /// 同一排相邻两个按钮之间的间距（逻辑像素）。
 const BUTTON_GAP: f32 = 8.0;
@@ -24,7 +26,7 @@ const ROW_GAP: f32 = 8.0;
 /// 标签条与打开的标签页之间的间距（逻辑像素）。
 const TAB_GAP: f32 = 12.0;
 /// 标签条上标题文字两侧的留白（逻辑像素）。
-pub(crate) const TAB_PAD: f32 = 12.0;
+pub(crate) const TAB_PAD: f32 = 8.0;
 /// 折叠面板中标题之间、标题与打开的内容之间的间距（逻辑像素）。
 const HEAD_GAP: f32 = 4.0;
 
@@ -118,6 +120,7 @@ fn key_walk(
         }
         NodeKind::Tabs {
             accordion,
+            subtle,
             selected,
             children,
             ..
@@ -127,6 +130,15 @@ fn key_walk(
             key.hash(hasher);
             open.hash(hasher);
             view.last_open(&key).hash(hasher);
+            if *accordion && *subtle {
+                if let Some((at, t)) = view.disclosure_panel(&key, open) {
+                    ((t * 1000.0).round() as u16).hash(hasher);
+                    path.push(at as u16);
+                    key_walk(&children[at], path, view, images, hasher);
+                    path.pop();
+                }
+                return;
+            }
             let Some(at) = open else {
                 return;
             };
@@ -134,6 +146,7 @@ fn key_walk(
             key_walk(&children[at], path, view, images, hasher);
             path.pop();
         }
+        NodeKind::Tree(_) => item_tree::state_key(node, view).hash(hasher),
         NodeKind::Control(_, Widget::Select { compact: true, .. }) => {
             node.id
                 .as_ref()
@@ -144,14 +157,24 @@ fn key_walk(
             children,
             max_height,
             grow,
+            float_above,
             backdrop,
+            open,
+            rail,
             ..
         } => {
             if let Some(backdrop) = backdrop {
                 images(&backdrop.source).hash(hasher);
             }
-            if (max_height.is_some() || *grow) && node.id.is_none() {
+            if (max_height.is_some() || *grow || *float_above) && node.id.is_none() {
                 path.hash(hasher);
+            }
+            if *rail || !*open || node.id.is_some() {
+                let t = view.fold_factor(node.id.as_ref(), *open);
+                ((t * 1000.0).round() as u16).hash(hasher);
+                if t <= 0.0 {
+                    return;
+                }
             }
             children.iter().enumerate().for_each(|(at, child)| {
                 path.push(at as u16);
@@ -240,16 +263,31 @@ impl Flow<'_> {
         let NodeKind::Button {
             text,
             compact,
+            primary,
+            subtle,
+            chip,
+            dismiss,
             icon,
             ..
         } = kind
         else {
             return width;
         };
+        if *chip {
+            let small = (self.size - 1.0).max(10.0);
+            let pad_l = if icon.is_some() { 24.0 } else { 8.0 };
+            let pad_r = if *dismiss { 22.0 } else { 8.0 };
+            let w = self.m.text(Font::ui(small), text) + pad_l + pad_r + 4.0;
+            return w.min(200.0).min(width).ceil().max(24.0);
+        }
         if *compact {
             return BUTTON_H.min(width);
         }
         let extra = if icon.is_some() { 22.0 } else { 0.0 };
+        if *subtle && !*primary {
+            let w = self.m.text(Font::ui(self.size), text) + extra + 16.0;
+            return w.min(width).ceil();
+        }
         let w = (self.m.text(Font::ui(self.size), text) + extra + 2.0 * DIALOG_BUTTON_PAD)
             .max(DIALOG_BUTTON_W);
         w.min(width).ceil()
@@ -299,13 +337,16 @@ impl Flow<'_> {
                 Some(prev) => bottom + gap.unwrap_or_else(|| between(prev, kind)),
                 None => bottom,
             };
+            let growing = matches!(node.kind, NodeKind::Box { grow: true, .. }) && self.grows;
             let h = self.node(node, path, (x, top, width), rows);
-            line = match (kind, rows.last()) {
-                (Gap::Button, Some(row)) => Some((row.x + row.w, top)),
-                _ => None,
-            };
-            bottom = top + h;
-            prev = Some(kind);
+            if h > 0.0 || growing {
+                line = match (kind, rows.last()) {
+                    (Gap::Button, Some(row)) => Some((row.x + row.w, top)),
+                    _ => None,
+                };
+                bottom = top + h;
+                prev = Some(kind);
+            }
             path.pop();
         }
         bottom - y
@@ -345,6 +386,7 @@ impl Flow<'_> {
                 } => Some((200.0 + self.label_width(caption, width)).min(width)),
                 NodeKind::Media(media) => Some(self.media_box(media, None, width).0),
                 NodeKind::Anim(anim) => Some(self.animation_box(anim, width).0),
+                NodeKind::Progress { spinner: true, .. } => Some(16.0),
                 NodeKind::Link { text, .. } => Some(
                     self.m
                         .text(Font::ui(self.size), text)
@@ -388,6 +430,7 @@ impl Flow<'_> {
                 fills => ((width - taken - gaps) / fills as f32).floor().max(least),
             };
             let (mut left, mut tallest) = (x, 0.0f32);
+            let mut placed: Vec<(usize, usize, usize, usize, f32)> = Vec::with_capacity(line.len());
             for at in line {
                 if self.pending {
                     break;
@@ -396,13 +439,40 @@ impl Flow<'_> {
                     .unwrap_or(fill)
                     .min(x + width - left)
                     .max(1.0);
+                let r_start = rows.len();
+                let a_start = self.anchors.len();
                 path.push(at as u16);
                 self.row = self.widths[base + at].map(|_| width);
                 let h = self.node(&nodes[at], path, (left, top, w), rows);
                 self.row = None;
                 path.pop();
+                placed.push((r_start, rows.len(), a_start, self.anchors.len(), h));
                 tallest = tallest.max(h);
                 left += w + gap;
+            }
+            if !self.pending && tallest > 0.0 {
+                // 单行横排（图标、文字、按钮、下拉等）按整行高度垂直居中；
+                // 多行横排（折行文本旁配图标）将矮元素与首行文字中心对齐。
+                let align_h = if tallest <= BUTTON_H + 4.0 {
+                    tallest
+                } else {
+                    text_line(self.size).max(20.0)
+                };
+                for (r_start, r_end, a_start, a_end, h) in placed {
+                    if h > 0.0 && h < align_h {
+                        let dy = ((align_h - h) / 2.0).round();
+                        if dy > 0.0 {
+                            for row in &mut rows[r_start..r_end] {
+                                row.y += dy;
+                            }
+                            for pos in &mut self.anchors[a_start..a_end] {
+                                if pos.route == self.route {
+                                    pos.y += dy;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             top += tallest;
         }
@@ -532,6 +602,14 @@ impl Flow<'_> {
                     width,
                 )
             }
+            NodeKind::Canvas(spec) => {
+                let Some(id) = &node.id else { return 0.0 };
+                (
+                    RowKind::Canvas(id.clone(), spec.clone()),
+                    f32::from(spec.height.unwrap_or(1)),
+                    width,
+                )
+            }
             NodeKind::Heading(text) => {
                 let Some(lines) = self.lines(node, text, width, heading) else {
                     return 0.0;
@@ -576,14 +654,18 @@ impl Flow<'_> {
                 };
                 (RowKind::Rich(lines), h, width)
             }
-            NodeKind::Code { text, language } => {
-                let pad = size;
-                let room = (width - 2.0 * pad).max(size);
+            NodeKind::Code {
+                text,
+                language,
+                action,
+            } => {
+                let reserve = if action.is_some() { 30.0 } else { 0.0 };
+                let room = (width - 2.0 * CODE_PAD_X - reserve).max(size);
                 let runs = code_runs(text, language, room, size, |font, text| {
                     self.m.text(font, text)
                 });
-                let h = 2.0 * pad + runs.len() as f32 * code_line(size);
-                (RowKind::Code(runs), h, width)
+                let h = 2.0 * CODE_PAD_Y + runs.len() as f32 * code_line(size);
+                (RowKind::Code(runs, action.clone()), h, width)
             }
             NodeKind::Link { text, url } => {
                 let target = match (url, &node.id) {
@@ -615,24 +697,49 @@ impl Flow<'_> {
                 permille,
                 text,
                 tone,
+                spinner,
+                bleed,
             } => {
-                let Some(caption) = self.lines(node, text, width, body) else {
-                    return 0.0;
-                };
-                let above = match caption.is_empty() {
-                    true => 0.0,
-                    false => caption.len() as f32 * text_h + PROGRESS_GAP,
-                };
-                let kind = RowKind::Progress {
-                    permille: *permille,
-                    caption,
-                    tone: *tone,
-                };
-                (kind, above + PROGRESS_H, width)
+                if *spinner {
+                    let Some(caption) = self.lines(node, "", width, body) else {
+                        return 0.0;
+                    };
+                    let kind = RowKind::Progress {
+                        permille: None,
+                        caption,
+                        tone: *tone,
+                        spinner: true,
+                        bleed: false,
+                    };
+                    (kind, text_h.max(20.0), 16.0)
+                } else {
+                    let Some(caption) = self.lines(node, text, width, body) else {
+                        return 0.0;
+                    };
+                    let bar_h = match (permille.is_none(), caption.is_empty()) {
+                        (true, true) => 1.0,
+                        _ => PROGRESS_H,
+                    };
+                    let above = match caption.is_empty() {
+                        true => 0.0,
+                        false => caption.len() as f32 * text_h + PROGRESS_GAP,
+                    };
+                    let kind = RowKind::Progress {
+                        permille: *permille,
+                        caption,
+                        tone: *tone,
+                        spinner: false,
+                        bleed: *bleed,
+                    };
+                    (kind, above + bar_h, width)
+                }
             }
             NodeKind::Button {
                 text,
                 primary,
+                subtle,
+                chip,
+                dismiss,
                 disabled,
                 tooltip,
                 icon,
@@ -644,6 +751,9 @@ impl Flow<'_> {
                     id: id.clone(),
                     text: text.clone(),
                     primary: *primary,
+                    subtle: *subtle,
+                    chip: *chip,
+                    dismiss: *dismiss,
                     disabled: *disabled,
                     icon: icon.clone(),
                     compact: *compact,
@@ -652,7 +762,7 @@ impl Flow<'_> {
                         .or_else(|| compact.then_some(text.as_str()))
                         .map(Arc::from),
                 };
-                (kind, BUTTON_H, w)
+                (kind, if *chip { CHIP_H } else { BUTTON_H }, w)
             }
             NodeKind::Control(caption, widget) => {
                 let Some(id) = &node.id else { return 0.0 };
@@ -686,7 +796,7 @@ impl Flow<'_> {
                         });
                         h
                     }
-                    false => DIALOG_FIELD_H,
+                    false => BUTTON_H,
                 };
                 let kind = RowKind::Input {
                     caption: caption.clone(),
@@ -697,7 +807,14 @@ impl Flow<'_> {
                 };
                 (kind, h, width)
             }
-            NodeKind::Separator => (RowKind::Separator, 1.0, width),
+            NodeKind::Tree(tree) => {
+                let Some(id) = &node.id else { return 0.0 };
+                let full = x == 0.0 && width == self.width;
+                let rows = TreeRows::new(tree, self.view.trees.get(id), full);
+                let h = rows.height();
+                (RowKind::Tree(id.clone(), rows), h, width)
+            }
+            NodeKind::Separator { bleed } => (RowKind::Separator { bleed: *bleed }, 1.0, width),
             NodeKind::Media(media) => {
                 let (w, h, scale) = self.media_box(media, None, width);
                 (RowKind::Media(media.clone(), scale), h, w)
@@ -715,24 +832,42 @@ impl Flow<'_> {
                 gap,
                 children,
                 card,
+                surface,
+                rail,
+                flush,
+                float_above,
+                open,
                 max_height,
                 anchor_end,
                 grow,
                 center,
+                hover_reveal,
                 backdrop,
                 click,
                 selected,
                 drop,
                 ..
             } => {
+                let reveal = self.view.fold_factor(node.id.as_ref(), *open);
+                if reveal <= 0.0 {
+                    return 0.0;
+                }
                 let gap = gap.map(f32::from);
-                let grows = *grow && self.grows && !*row;
+                let grows = *grow && self.grows && !*row && !*float_above;
                 let outer = std::mem::replace(&mut self.grows, grows);
                 // 不单独成行的纵排容器沿用外层的居中，其余容器只看自己的设置。
-                let inherits = card.is_none() && max_height.is_none() && !grows;
+                let inherits = card.is_none()
+                    && !*surface
+                    && !*rail
+                    && !*flush
+                    && !*float_above
+                    && reveal >= 1.0
+                    && max_height.is_none()
+                    && !grows;
                 let click = node.id.clone().filter(|_| *click);
                 let drop = node.id.clone().filter(|_| *drop);
-                let plain = inherits && click.is_none() && drop.is_none() && !*selected;
+                let plain =
+                    inherits && click.is_none() && drop.is_none() && !*selected && !*hover_reveal;
                 let centers = !*row && (*center || inherits && self.center);
                 let outer_center = std::mem::replace(&mut self.center, centers);
                 let mut layout = |flow: &mut Self, pos, out: &mut Vec<PageRow>| match row {
@@ -748,37 +883,59 @@ impl Flow<'_> {
                     }
                     return h;
                 }
-                let scrolls = max_height.is_some() || grows;
+                let scrolls = max_height.is_some() || grows || *float_above;
                 let limit = match grows {
                     true => f32::INFINITY,
                     false => max_height.map_or(f32::INFINITY, |h| h as f32),
                 };
-                // 卡片留 12 像素内边距，可点击或选中的容器留 6 像素，背景因此不贴着内容。
-                let pad = if card.is_some() {
-                    12.0_f32.min((limit - 1.0) / 2.0)
-                } else if click.is_some() || *selected {
-                    6.0_f32.min((limit - 1.0) / 2.0)
+                // 卡片、表面与悬浮弹层上下留 8px、左右留 10px；引导轨上下 2px、左缩进 30px；
+                // 紧凑交互行（flush / 可点击 / 选中）上下 4px、左右 8px，确保悬停胶囊四周呼吸感均匀不贴边。
+                let pad = if *float_above || card.is_some() || *surface {
+                    8.0_f32.min((limit - 1.0) / 2.0)
+                } else if *rail {
+                    2.0_f32.min((limit - 1.0) / 2.0)
+                } else if *flush || click.is_some() || *selected {
+                    4.0_f32.min((limit - 1.0) / 2.0)
                 } else {
                     0.0
                 };
-                let inset = pad.min((width - 1.0) / 2.0);
+                let (left_inset, right_inset) = if *rail {
+                    (RAIL_PAD.min((width - 1.0).max(0.0)), 0.0)
+                } else if *float_above || card.is_some() || *surface {
+                    let inset = 10.0_f32.min((width - 1.0) / 2.0);
+                    (inset, inset)
+                } else if *flush || click.is_some() || *selected {
+                    let inset = 8.0_f32.min((width - 1.0) / 2.0);
+                    (inset, inset)
+                } else {
+                    (0.0, 0.0)
+                };
                 // 滚动条叠在内容的右缘，不占用内容的宽度，各列的左右边缘因此一致。
-                let inner = (width - 2.0 * inset).max(1.0);
+                let inner = (width - left_inset - right_inset).max(1.0);
                 let mut nested = Vec::new();
                 let level = self.route.iter().position(|&at| at == 0);
                 if let Some(level) = level {
                     self.route[level] = rows.len() as u16 + 1;
                 }
                 let anchor = self.anchor.take();
-                let h = layout(self, (x + inset, 0.0, inner), &mut nested);
+                let h = layout(self, (x + left_inset, 0.0, inner), &mut nested);
                 self.anchor = anchor;
                 (self.grows, self.center) = (outer, outer_center);
                 if centers {
-                    center::rows(&mut nested, (x + inset, (width - 2.0 * inset).max(1.0)));
+                    center::rows(&mut nested, (x + left_inset, inner));
                 }
                 if let Some(level) = level {
                     self.route[level] = 0;
                 }
+                let full = pad == 0.0
+                    && !*rail
+                    && nested.iter().any(|row| {
+                        matches!(
+                            &row.kind,
+                            RowKind::Tree(_, TreeRows { full: true, .. })
+                                | RowKind::Container { full: true, .. }
+                        )
+                    });
                 let content = Laid {
                     widths: Vec::new(),
                     anchors: Vec::new(),
@@ -795,28 +952,46 @@ impl Flow<'_> {
                     (media.source.clone(), (w, h))
                 });
                 // grow 容器的高度在整页排好后由 `grow` 模块确定，排版时先按零高度占位。
+                let natural = (h + 2.0 * pad).min(limit);
                 let height = if grows {
                     0.0
+                } else if reveal < 1.0 {
+                    (natural * reveal).round().max(1.0)
                 } else {
-                    (h + 2.0 * pad).min(limit)
+                    natural
                 };
-                (
-                    RowKind::Container {
-                        end: *anchor_end && scrolls,
-                        grow: grows,
-                        middle: (grows && *center).then_some(0.0),
-                        key,
-                        click,
-                        drop,
-                        selected: *selected,
-                        card: *card,
-                        pad,
-                        backdrop,
-                        content: Arc::new(content),
-                    },
-                    height,
-                    width,
-                )
+                let container = RowKind::Container {
+                    end: *anchor_end && scrolls,
+                    grow: grows,
+                    middle: (grows && *center).then_some(0.0),
+                    key,
+                    click,
+                    drop,
+                    selected: *selected,
+                    hover_reveal: *hover_reveal,
+                    card: *card,
+                    surface: *surface,
+                    rail: *rail,
+                    float_above: *float_above,
+                    reveal,
+                    pad,
+                    backdrop,
+                    full,
+                    content: Arc::new(content),
+                };
+                if *float_above {
+                    rows.push(PageRow {
+                        anchor: self.anchor,
+                        x,
+                        y,
+                        h: natural,
+                        w: width,
+                        kind: container,
+                        target: None,
+                    });
+                    return 0.0;
+                }
+                (container, height, width)
             }
             NodeKind::Tabs { .. } => {
                 let outer = std::mem::replace(&mut self.grows, false);
@@ -848,6 +1023,10 @@ impl Flow<'_> {
     ) -> f32 {
         let NodeKind::Tabs {
             accordion,
+            subtle,
+            bleed,
+            loading,
+            closable,
             titles,
             selected,
             children,
@@ -861,23 +1040,27 @@ impl Flow<'_> {
         }
         let key: Arc<str> = Arc::from(&*tabs_key(node.id.as_ref(), path));
         let open = self.view.open_child(&key, *accordion, *selected, count);
-        let title = |at: usize| match titles.get(at).filter(|title| !title.trim().is_empty()) {
-            Some(title) => title.clone(),
-            None => (at + 1).to_string(),
-        };
+        let title = |at: usize| tab_title(titles, at).into_owned();
         let mut top = y;
         if *accordion {
+            let head_h = if *subtle { DISCLOSURE_H } else { TAB_H };
             let cursor = open
                 .unwrap_or_else(|| self.view.last_open(&key))
                 .min(count - 1);
+            let animated = (*subtle)
+                .then(|| self.view.disclosure_panel(&key, open))
+                .flatten();
             for (at, child) in children.iter().enumerate() {
                 if at > 0 {
                     top += HEAD_GAP;
                 }
+                let title = title(at);
                 let kind = RowKind::AccordionHead {
                     key: Arc::clone(&key),
                     index: at as u16,
-                    title: title(at),
+                    mark: title_mark(&key, count, &title),
+                    subtle: *subtle,
+                    title,
                     open: open == Some(at),
                     cursor: cursor == at,
                 };
@@ -886,12 +1069,80 @@ impl Flow<'_> {
                     target: None,
                     x,
                     y: top,
-                    h: TAB_H,
+                    h: head_h,
                     w: width,
                     kind,
                 });
-                top += TAB_H;
-                if open == Some(at) {
+                top += head_h;
+                if *subtle {
+                    if let Some((shown, reveal)) = animated
+                        && shown == at
+                    {
+                        let left_inset = RAIL_PAD.min((width - 1.0).max(0.0));
+                        let inner = (width - left_inset).max(1.0);
+                        let pad = 2.0;
+                        let mut nested = Vec::new();
+                        let level = self.route.iter().position(|&slot| slot == 0);
+                        if let Some(level) = level {
+                            self.route[level] = rows.len() as u16 + 1;
+                        }
+                        path.push(at as u16);
+                        let anchor = self.anchor.take();
+                        let h = self.node(child, path, (x + left_inset, 0.0, inner), &mut nested);
+                        self.anchor = anchor;
+                        path.pop();
+                        if let Some(level) = level {
+                            self.route[level] = 0;
+                        }
+                        if !nested.is_empty() {
+                            top += (HEAD_GAP * reveal).round();
+                            let content = Laid {
+                                widths: Vec::new(),
+                                anchors: Vec::new(),
+                                bounds: Laid::bounds(&nested),
+                                rows: nested,
+                                h,
+                                fields: Vec::new(),
+                                sections: Vec::new(),
+                                images: HashMap::new(),
+                            };
+                            let natural = h + 2.0 * pad;
+                            let height = if reveal < 1.0 {
+                                (natural * reveal).round().max(1.0)
+                            } else {
+                                natural
+                            };
+                            rows.push(PageRow {
+                                anchor: self.anchor,
+                                target: None,
+                                x,
+                                y: top,
+                                h: height,
+                                w: width,
+                                kind: RowKind::Container {
+                                    end: false,
+                                    grow: false,
+                                    middle: None,
+                                    key: None,
+                                    click: None,
+                                    drop: None,
+                                    selected: false,
+                                    hover_reveal: false,
+                                    card: None,
+                                    surface: false,
+                                    rail: true,
+                                    float_above: false,
+                                    reveal,
+                                    pad,
+                                    backdrop: None,
+                                    full: false,
+                                    content: Arc::new(content),
+                                },
+                            });
+                            top += height;
+                        }
+                    }
+                } else if open == Some(at) {
                     top += HEAD_GAP;
                     path.push(at as u16);
                     top += self.node(child, path, (x, top, width), rows);
@@ -905,11 +1156,17 @@ impl Flow<'_> {
         let mut list = Vec::with_capacity(count);
         for at in 0..count {
             let text = title(at);
-            let w = (self.m.text(font, &text) + 2.0 * TAB_PAD).ceil().min(width);
+            let extra = if *closable {
+                TAB_PAD + 24.0
+            } else {
+                2.0 * TAB_PAD
+            };
+            let w = (self.m.text(font, &text) + extra).ceil().min(width);
             if left > 0.0 && left + w > width {
                 (left, line) = (0.0, line + TAB_H);
             }
             list.push(TabTitle {
+                mark: title_mark(&key, count, &text),
                 text,
                 x: left,
                 y: line,
@@ -921,6 +1178,9 @@ impl Flow<'_> {
             key,
             titles: list,
             open: open.map(|at| at as u16),
+            bleed: *bleed,
+            loading: *loading,
+            closable: *closable,
         };
         let h = line + TAB_H;
         rows.push(PageRow {

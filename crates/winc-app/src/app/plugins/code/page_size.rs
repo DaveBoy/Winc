@@ -39,8 +39,9 @@ impl App {
             return None;
         }
         let wide = matches!(&page.state, PageState::Ready(tree) if tree.wide);
-        let (_, width) = page_column(area, wide);
-        Some([width, (area.h - page_pad(page) * 2.0).max(0.0)])
+        let (_, width) = page_column(area, wide, page.panel);
+        let (pad_top, pad_bottom) = page_pad(page);
+        Some([width, (area.h - pad_top - pad_bottom).max(0.0)])
     }
 
     /// 记下页面 `doc` 现在的尺寸，随后发出的 `winc/pageOpened` 或 `winc/pageMoved` 带上它。

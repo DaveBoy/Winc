@@ -122,6 +122,31 @@ pub(super) fn percent(zoom: f64) -> String {
     (zoom * 100.).round().to_string()
 }
 
+/// 按钮与分组在工具栏内的排布结果。
+pub(crate) struct ToolbarLayout {
+    pub(crate) height: f32,
+    /// 与 [`Toolbar::buttons`] 顺序一一对应的按钮区域。
+    pub(crate) buttons: Vec<Rect>,
+    /// 同行相邻分组之间的竖向分隔线 `(x, top_y)`，高度固定为 `SEP_HEIGHT`。
+    pub(crate) separators: Vec<(f32, f32)>,
+    /// 粗细/字号只读数值的显示区域（位于 `-` 与 `+` 之间）。
+    pub(crate) size_rect: Option<Rect>,
+    /// 多页文档当前页码 `3 / 24` 的显示区域。
+    pub(crate) page_rect: Option<Rect>,
+}
+
+/// 竖向分隔线的高度（逻辑像素）。
+pub(crate) const SEP_HEIGHT: f32 = 14.;
+const ROW_H: f32 = 28.;
+const ROW_PAD_Y: f32 = 4.;
+const ROW_GAP: f32 = 4.;
+const BTN_W: f32 = 28.;
+const SIZE_W: f32 = 22.;
+const ZOOM_W: f32 = 44.;
+const INNER_GAP: f32 = 2.;
+const SUB_GAP: f32 = 6.;
+const SEP_SLOT: f32 = 13.;
+
 /// 当前窗口会话中的选项与键盘焦点。
 #[derive(Clone)]
 pub(crate) struct Toolbar {
@@ -140,6 +165,9 @@ pub(crate) struct Toolbar {
     pub(crate) level: Arc<str>,
     /// 是否还能缩小、放大。
     pub(super) zoomable: (bool, bool),
+    /// 当前页与总页数（从 1 起），多页文档才显示。
+    page_pos: (usize, usize),
+    pub(crate) page: Option<Arc<str>>,
 }
 impl Toolbar {
     pub(crate) fn buttons(&self) -> impl Iterator<Item = Button> {
@@ -150,48 +178,190 @@ impl Toolbar {
             .chain(self.file.then_some([Save, Revert]).into_iter().flatten())
             .chain([ZoomOut, ZoomReset, ZoomIn])
     }
-    /// 按钮数与缩放比例按钮的序号，该按钮占两格。
-    fn wide(&self) -> (usize, usize) {
-        let n = self.buttons().count();
-        (n, n - 2)
+
+    /// 当前激活工具的粗细或字号紧凑文本（如 `2`、`1.5`、`14`）。
+    pub(crate) fn size_label(&self) -> String {
+        let v = self.tools[self.active].size();
+        if (v - v.round()).abs() < 0.05 {
+            format!("{}", v.round() as i64)
+        } else {
+            format!("{v:.1}")
+        }
     }
-    /// 每行 `cols` 格时占用的格数，缩放比例按钮不跨行。
-    fn cells(&self, cols: usize) -> usize {
-        let (n, wide) = self.wide();
-        n + 1 + usize::from(wide % cols == cols - 1)
+
+    /// 记下多页文档的当前页与总页数，只在变化时更新文字。
+    pub(super) fn show_page(&mut self, current: usize, total: usize) {
+        if total <= 1 {
+            if self.page.is_some() {
+                self.page_pos = (0, 0);
+                self.page = None;
+            }
+            return;
+        }
+        let pos = (current.clamp(1, total), total);
+        if self.page_pos != pos {
+            self.page_pos = pos;
+            self.page = Some(format!("{} / {}", pos.0, pos.1).into());
+        }
     }
-    /// 按视图的宽高排列按钮，宽度不足时换行，返回列数以及单格的宽和高。
-    fn grid(&self, area: Rect) -> (usize, f32, f32) {
-        let cols = ((area.w / 28.) as usize).clamp(2, self.cells(usize::MAX));
-        let rows = self
-            .cells(cols)
-            .div_ceil(cols)
-            .min(((area.h - 40.) / 27.).max(1.) as usize);
-        let mut cols = self.cells(usize::MAX).div_ceil(rows).max(2);
-        cols += usize::from(self.cells(cols) > cols * rows);
-        let width = (area.w / cols as f32).min(32.);
-        (cols, width, 28f32.min(width.max(20.)))
+
+    /// 按语义分组（工具 / 样式 / 历史与文件 / 视图）排布按钮与分隔线，宽度不足时按组换行。
+    pub(crate) fn layout(&self, area: Rect) -> ToolbarLayout {
+        enum Item {
+            Btn(usize, f32),
+            Gap(f32),
+            Size,
+            Page(f32),
+        }
+        impl Item {
+            fn width(&self) -> f32 {
+                match *self {
+                    Self::Btn(_, w) | Self::Gap(w) | Self::Page(w) => w,
+                    Self::Size => SIZE_W,
+                }
+            }
+        }
+
+        let mut groups: Vec<Vec<Item>> = Vec::with_capacity(5);
+        let mut cursor = 0usize;
+
+        // 1. 工具组：若首个为选择光标，则单独成前置浏览组，与绘图工具以竖线区分。
+        let split_select =
+            self.tools.len() > 1 && self.tools.first().is_some_and(|t| t.kind == "select");
+        if split_select {
+            groups.push(vec![Item::Btn(0, BTN_W)]);
+            cursor = 1;
+        }
+        if cursor < self.tools.len() {
+            let mut draw_tools = Vec::new();
+            for i in cursor..self.tools.len() {
+                if !draw_tools.is_empty() {
+                    draw_tools.push(Item::Gap(INNER_GAP));
+                }
+                draw_tools.push(Item::Btn(i, BTN_W));
+            }
+            groups.push(draw_tools);
+            cursor = self.tools.len();
+        }
+
+        // 2. 样式组：颜色点 + 缩小 - 数值 + 放大。
+        groups.push(vec![
+            Item::Btn(cursor, BTN_W),
+            Item::Gap(4.),
+            Item::Btn(cursor + 1, BTN_W),
+            Item::Size,
+            Item::Btn(cursor + 2, BTN_W),
+        ]);
+        cursor += 3;
+
+        // 3. 历史与文件组：撤销 / 重做 (+ 保存 / 还原)。
+        let mut actions = vec![
+            Item::Btn(cursor, BTN_W),
+            Item::Gap(INNER_GAP),
+            Item::Btn(cursor + 1, BTN_W),
+        ];
+        cursor += 2;
+        if self.file {
+            actions.extend([
+                Item::Gap(SUB_GAP),
+                Item::Btn(cursor, BTN_W),
+                Item::Gap(INNER_GAP),
+                Item::Btn(cursor + 1, BTN_W),
+            ]);
+            cursor += 2;
+        }
+        groups.push(actions);
+
+        // 4. 视图组：多页页码 + 缩小 / 百分比 / 放大。
+        let mut view = Vec::new();
+        if let Some(page) = &self.page {
+            let pw = ((page.len() as f32) * 7. + 12.).clamp(42., 76.);
+            view.push(Item::Page(pw));
+            view.push(Item::Gap(SUB_GAP));
+        }
+        view.extend([
+            Item::Btn(cursor, BTN_W),
+            Item::Btn(cursor + 1, ZOOM_W),
+            Item::Btn(cursor + 2, BTN_W),
+        ]);
+        groups.push(view);
+
+        let group_widths: Vec<f32> = groups
+            .iter()
+            .map(|g| g.iter().map(Item::width).sum())
+            .collect();
+        let avail = (area.w - 16.).max(BTN_W);
+
+        // 按组换行，保证任意一组内的控件（如 `- 2 +`、`- 100% +`）不被截断。
+        let mut rows: Vec<(Vec<usize>, f32)> = Vec::new();
+        for (gi, &gw) in group_widths.iter().enumerate() {
+            let fits = rows
+                .last()
+                .is_some_and(|(_, rw)| *rw + SEP_SLOT + gw <= avail);
+            if fits {
+                let row = rows.last_mut().unwrap();
+                row.0.push(gi);
+                row.1 += SEP_SLOT + gw;
+            } else {
+                rows.push((vec![gi], gw));
+            }
+        }
+
+        let count = self.buttons().count();
+        let mut buttons = vec![Rect::default(); count];
+        let mut separators = Vec::new();
+        let mut size_rect = None;
+        let mut page_rect = None;
+
+        for (ri, (row_groups, row_w)) in rows.iter().enumerate() {
+            let y = area.y + ROW_PAD_Y + ri as f32 * (ROW_H + ROW_GAP);
+            // 窄于单组时按比例微缩按钮宽，避免溢出视口。
+            let scale = if *row_w > avail && *row_w > 0. {
+                (avail / *row_w).max(0.7)
+            } else {
+                1.
+            };
+            let used_w = *row_w * scale;
+            let mut x = (area.x + (area.w - used_w) * 0.5).max(area.x + 4.).round();
+            for (pos, &gi) in row_groups.iter().enumerate() {
+                if pos > 0 {
+                    let sep_w = SEP_SLOT * scale;
+                    separators.push(((x + sep_w * 0.5).round(), y + (ROW_H - SEP_HEIGHT) * 0.5));
+                    x += sep_w;
+                }
+                for item in &groups[gi] {
+                    let w = item.width() * scale;
+                    match *item {
+                        Item::Btn(idx, _) => {
+                            buttons[idx] = Rect::new(x, y, w, ROW_H);
+                        }
+                        Item::Size => {
+                            size_rect = Some(Rect::new(x, y, w, ROW_H));
+                        }
+                        Item::Page(_) => {
+                            page_rect = Some(Rect::new(x, y, w, ROW_H));
+                        }
+                        Item::Gap(_) => {}
+                    }
+                    x += w;
+                }
+            }
+        }
+
+        let row_count = rows.len().max(1) as f32;
+        let height = ROW_PAD_Y * 2. + row_count * ROW_H + (row_count - 1.) * ROW_GAP + 1.;
+        ToolbarLayout {
+            height,
+            buttons,
+            separators,
+            size_rect,
+            page_rect,
+        }
     }
+
     /// 工具栏在视图上沿占的高度。
     pub(crate) fn height(&self, area: Rect) -> f32 {
-        let (cols, _, height) = self.grid(area);
-        height * self.cells(cols).div_ceil(cols) as f32 + 6.
-    }
-    /// 各按钮在视图 `area` 上沿的位置，与 [`Self::buttons`] 依次对应。
-    pub(crate) fn places(&self, area: Rect) -> impl Iterator<Item = Rect> + use<> {
-        let (cols, width, height) = self.grid(area);
-        let (n, wide) = self.wide();
-        let skip = usize::from(wide % cols == cols - 1);
-        let left = area.x + (area.w - width * cols as f32) * 0.5;
-        (0..n).map(move |i| {
-            let at = i + if i < wide { 0 } else { skip } + usize::from(i > wide);
-            Rect::new(
-                left + (at % cols) as f32 * width,
-                area.y + 2. + (at / cols) as f32 * height,
-                if i == wide { width * 2. } else { width },
-                height,
-            )
-        })
+        self.layout(area).height
     }
     /// 记下视图的缩放倍数，只在改变时重写文字。
     pub(super) fn show_zoom(&mut self, zoom: f64, (min, max): (f64, f64)) {
@@ -325,7 +495,7 @@ pub(super) struct Caption {
     pub index: usize,
     pub mark: Mark,
     pub input: pages::PageField,
-    pub paint: crate::plugin_page::FieldPaint,
+    pub layout: paint::Layout,
 }
 
 pub(super) struct EditorState {
@@ -370,6 +540,8 @@ impl EditorState {
                 zoom: 0.,
                 level: "".into(),
                 zoomable: (false, false),
+                page_pos: (0, 0),
+                page: None,
             },
             seq: 0,
             queue: VecDeque::new(),

@@ -39,15 +39,6 @@ const COLOR_KEYS: [&str; 11] = [
 ];
 /// `colors.gutter` 的键：普通行、光标所在行的行号。
 const GUTTER_KEYS: [&str; 2] = ["normal", "current"];
-/// `colors.search` 的键：普通匹配、当前匹配、概览标尺、列表命中、选中词的其他出现及其标尺。
-const SEARCH_KEYS: [&str; 6] = [
-    "match",
-    "current",
-    "ruler",
-    "resultMatch",
-    "occurrence",
-    "rulerOccurrence",
-];
 /// `colors.git` 的键。
 const GIT_KEYS: [&str; 5] = ["modified", "added", "deleted", "conflict", "untracked"];
 /// `colors.diff` 的键：修改、新增、删除。
@@ -94,6 +85,119 @@ pub const ANSI_KEYS: [&str; 16] = [
     "brightCyan",
     "brightWhite",
 ];
+
+struct ColorGroup {
+    name: &'static str,
+    keys: &'static [&'static str],
+    fields: &'static [ColorField],
+}
+
+struct ColorField {
+    value: fn(&mut Overrides) -> &mut Option<Color>,
+    resolved: fn(&Palette) -> Color,
+    sources: &'static [&'static str],
+}
+
+/// 同一份对照表用于解析、导入和生成主题文件，字段顺序也是文件中的顺序。
+macro_rules! color_groups {
+    ($($group:literal { $($key:literal => $field:ident [$($source:literal),*],)+ })+) => {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        pub(super) struct Overrides {
+            $($( $field: Option<Color>, )+)+
+        }
+
+        impl Overrides {
+            pub(super) const NONE: Self = Self { $($( $field: None, )+)+ };
+
+            fn apply_fields(&self, p: &mut Palette) {
+                $($( if let Some(color) = self.$field { p.$field = color; } )+)+
+            }
+        }
+
+        const GROUPS: &[ColorGroup] = &[$(ColorGroup {
+            name: $group,
+            keys: &[$($key),+],
+            fields: &[$(ColorField {
+                value: |o| &mut o.$field,
+                resolved: |p| p.$field,
+                sources: &[$($source),*],
+            }),+],
+        }),+];
+    };
+}
+
+color_groups! {
+    "find" {
+        "match" => search_match ["editor.findMatchHighlightBackground"],
+        "current" => search_current ["editor.findMatchBackground"],
+        "ruler" => search_ruler ["editorOverviewRuler.findMatchForeground"],
+        "resultMatch" => search_result [],
+    }
+    "terminal" {
+        "foreground" => terminal_fg ["terminal.foreground"],
+        "background" => terminal_bg ["terminal.background"],
+        "cursor" => terminal_cursor ["terminalCursor.foreground"],
+        "cursorText" => terminal_cursor_text ["terminalCursor.background"],
+        "selection" => terminal_selection ["terminal.selectionBackground"],
+    }
+    "editor" {
+        "caret" => caret ["editorCursor.foreground"],
+        "currentLine" => current_line ["editor.lineHighlightBackground"],
+        "selectionInactive" => selection_inactive ["editor.inactiveSelectionBackground"],
+        "occurrence" => occurrence ["editor.wordHighlightBackground"],
+        "matchBrace" => match_brace ["editorBracketMatch.background"],
+        "indentGuide" => indent_guide [
+            "editorIndentGuide.background1", "editorIndentGuide.background"
+        ],
+        "indentGuideActive" => indent_guide_active [
+            "editorIndentGuide.activeBackground1", "editorIndentGuide.activeBackground"
+        ],
+        "rulerOccurrence" => ruler_occurrence [],
+    }
+}
+
+impl Overrides {
+    pub(super) fn apply(&self, p: &mut Palette) {
+        self.apply_fields(p);
+        if let Some(bg) = self.terminal_bg {
+            p.terminal_bg = super::opaque(bg, p.editor_bg);
+            p.terminal_cursor_text = self.terminal_cursor_text.unwrap_or(p.terminal_bg);
+        }
+        // 未指定终端颜色时，光标沿用编辑区光标，组字沿用界面文字颜色，失焦选区沿用列表失焦底色。
+        p.terminal_cursor = self.terminal_cursor.unwrap_or(p.caret);
+        p.terminal_preedit = self.terminal_fg.unwrap_or(p.text);
+        p.terminal_selection_inactive = self.terminal_selection.unwrap_or(p.selected_inactive);
+        for (alpha, color) in p
+            .search_overlay_alpha
+            .iter_mut()
+            .zip([self.search_match, self.search_current])
+        {
+            if let Some(color) = color
+                && color.a < 1.0
+            {
+                *alpha = color.a;
+            }
+        }
+    }
+
+    /// 叠加色保留透明度。完全透明的标记没有可见内容，继续查找后备颜色。
+    pub(super) fn import(
+        &mut self,
+        lookup: impl Fn(&str) -> Result<Option<Color>, String>,
+    ) -> Result<(), String> {
+        for field in GROUPS.iter().flat_map(|group| group.fields) {
+            for &key in field.sources {
+                if let Some(color) = lookup(key)?
+                    && color.a > 0.0
+                {
+                    *(field.value)(self) = Some(color);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 /// 解析用户主题，返回配色和被忽略的设置所对应的提示。
 ///
@@ -149,23 +253,11 @@ pub(super) fn parse_theme(id: &str, text: &str) -> Result<(UserTheme, Vec<String
     if let Some(tinted_rows) = tinted_rows {
         tokens.tinted_rows = tinted_rows;
     }
-    let mut search = [None; SEARCH_KEYS.len()];
     if let Some(colors) = fields.get("colors") {
-        apply_colors(&mut tokens, &mut search, colors, &mut problems);
+        apply_colors(&mut tokens, colors, &mut problems);
     }
 
-    let mut palette = if dark == base.tokens.dark {
-        base.build(tokens)
-    } else {
-        Palette::build(tokens)
-    };
-    // 搜索色由调色板按外观推算，只覆盖用户明确指定的项。
-    palette.search_match = search[0].unwrap_or(palette.search_match);
-    palette.search_current = search[1].unwrap_or(palette.search_current);
-    palette.search_ruler = search[2].unwrap_or(palette.search_ruler);
-    palette.search_result = search[3].unwrap_or(palette.search_result);
-    palette.occurrence = search[4].unwrap_or(palette.occurrence);
-    palette.ruler_occurrence = search[5].unwrap_or(palette.ruler_occurrence);
+    let palette = base.build(tokens);
     Ok((
         UserTheme {
             id: id.to_owned(),
@@ -179,12 +271,7 @@ pub(super) fn parse_theme(id: &str, text: &str) -> Result<(UserTheme, Vec<String
     ))
 }
 
-fn apply_colors(
-    tokens: &mut Tokens,
-    search: &mut [Option<Color>; SEARCH_KEYS.len()],
-    value: &Json,
-    problems: &mut Vec<String>,
-) {
+fn apply_colors(tokens: &mut Tokens, value: &Json, problems: &mut Vec<String>) {
     let Some(fields) = value.as_object() else {
         problems.push(t!("config-not-object", name = "colors"));
         return;
@@ -192,9 +279,8 @@ fn apply_colors(
     for (key, value) in fields {
         let path = format!("colors.{key}");
         match key.as_str() {
-            "search" => apply_group(&SEARCH_KEYS, value, &path, problems, |i, c| {
-                search[i] = Some(c);
-            }),
+            // V3/V4 的日志搜索主题使用 `colors.search` 分组；映射到新的 find / editor 覆盖项。
+            "search" => apply_legacy_search(tokens, value, &path, problems),
             "gutter" => apply_group(&GUTTER_KEYS, value, &path, problems, |i, c| {
                 tokens.gutter[i] = c;
             }),
@@ -219,6 +305,11 @@ fn apply_colors(
             "ansi" => apply_group(&ANSI_KEYS, value, &path, problems, |i, c| {
                 tokens.ansi[i] = c;
             }),
+            key if let Some(group) = GROUPS.iter().find(|group| group.name == key) => {
+                apply_group(group.keys, value, &path, problems, |i, c| {
+                    *(group.fields[i].value)(&mut tokens.overrides) = Some(c);
+                });
+            }
             key => match color_mut(tokens, key) {
                 Some(target) => apply_color(target, value, &path, problems),
                 None => problems.push(t!("config-unknown-key", key = path)),
@@ -250,8 +341,8 @@ fn color_mut<'a>(tokens: &'a mut Tokens, key: &str) -> Option<&'a mut Color> {
 /// `base` 是推算后做调整的内置主题；颜色都已写出，`base` 只保留该主题对配色的调整。
 pub(super) fn theme_file(name: &str, base: &str, tokens: &Tokens, palette: &Palette) -> String {
     let mut tokens = *tokens;
-    let byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
     let hex = |color: Color| {
+        let byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
         let (r, g, b) = (byte(color.r), byte(color.g), byte(color.b));
         let a = byte(color.a);
         if a == 255 {
@@ -280,28 +371,6 @@ pub(super) fn theme_file(name: &str, base: &str, tokens: &Tokens, palette: &Pale
     for (key, keys, values) in groups {
         colors.push(format!("    \"{key}\": {}", group(keys, values)));
     }
-    // 内置透明度无法用 8 位精确表示时仅作示例，避免复制主题时改变原色。
-    let search = [
-        palette.search_match,
-        palette.search_current,
-        palette.search_ruler,
-        palette.search_result,
-        palette.occurrence,
-        palette.ruler_occurrence,
-    ];
-    let lines = SEARCH_KEYS
-        .iter()
-        .zip(search)
-        .map(|(key, color)| {
-            let prefix = if color.a == f32::from(byte(color.a)) / 255.0 {
-                ""
-            } else {
-                "// "
-            };
-            format!("      {prefix}\"{key}\": {},", hex(color))
-        })
-        .collect::<Vec<_>>();
-    colors.push(format!("    \"search\": {{\n{}\n    }}", lines.join("\n")));
     // `diff` 单独写出：`deleted` 未覆盖时以注释提示，保持新主题文件与原内置主题配色完全一致。
     let diff_modified = tokens.diff[0].unwrap_or(tokens.git[0]);
     let diff_added = tokens.diff[1].unwrap_or(tokens.git[1]);
@@ -315,6 +384,30 @@ pub(super) fn theme_file(name: &str, base: &str, tokens: &Tokens, palette: &Pale
         ),
     };
     colors.push(format!("    \"diff\": {diff_block}"));
+    // 只写入来源主题显式指定的颜色，其余行注释掉，保留随基本色变化的推算规则。
+    for group in GROUPS {
+        let entries: Vec<_> = group
+            .keys
+            .iter()
+            .zip(group.fields)
+            .map(|(key, field)| (*key, *(field.value)(&mut tokens.overrides), field))
+            .collect();
+        let last_active = entries.iter().rposition(|(_, value, _)| value.is_some());
+        let mut lines = Vec::with_capacity(entries.len());
+        for (i, (key, value, field)) in entries.into_iter().enumerate() {
+            let prefix = if value.is_some() { "" } else { "// " };
+            let comma = if last_active == Some(i) || (value.is_none() && i + 1 == group.keys.len())
+            {
+                ""
+            } else {
+                ","
+            };
+            let color = value.unwrap_or_else(|| (field.resolved)(palette));
+            lines.push(format!("      {prefix}\"{key}\": {}{comma}", hex(color)));
+        }
+        let name = group.name;
+        colors.push(format!("    \"{name}\": {{\n{}\n    }}", lines.join("\n")));
+    }
     let syntax = tokens.resolved_syntax();
     for (key, keys, values) in [
         ("syntax", &SYNTAX_KEYS[..], &syntax[..]),
@@ -369,6 +462,32 @@ fn apply_color(target: &mut Color, value: &Json, path: &str, problems: &mut Vec<
     }
 }
 
+/// 兼容日志搜索定制版 V3/V4 的 `colors.search` 分组。
+///
+/// 键与 V4 一致：match、current、ruler、resultMatch、occurrence、rulerOccurrence；
+/// 对应到新的 find / editor 覆盖项。旧主题文件无需改写即可继续生效。
+fn apply_legacy_search(tokens: &mut Tokens, value: &Json, path: &str, problems: &mut Vec<String>) {
+    const LEGACY_SEARCH_KEYS: [&str; 6] = [
+        "match",
+        "current",
+        "ruler",
+        "resultMatch",
+        "occurrence",
+        "rulerOccurrence",
+    ];
+    apply_group(&LEGACY_SEARCH_KEYS, value, path, problems, |i, color| {
+        let overrides = &mut tokens.overrides;
+        match i {
+            0 => overrides.search_match = Some(color),
+            1 => overrides.search_current = Some(color),
+            2 => overrides.search_ruler = Some(color),
+            3 => overrides.search_result = Some(color),
+            4 => overrides.occurrence = Some(color),
+            _ => overrides.ruler_occurrence = Some(color),
+        }
+    });
+}
+
 fn parse_color(text: &str) -> Option<Color> {
     let digits = text.strip_prefix('#')?;
     if !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
@@ -407,113 +526,6 @@ mod tests {
             assert_eq!(theme.name, "名称 \"引号\"");
             assert_eq!(theme.palette, *entry.palette, "{}", entry.id);
         }
-    }
-
-    #[test]
-    fn active_selection_can_be_customized_independently_of_find_highlights() {
-        for (base, expected) in [("winc-day", "#FF9800D6"), ("winc-night", "#ED730094")] {
-            let default = BuiltIn::by_id(base).unwrap().palette;
-            assert_eq!(default.selection, parse_color(expected).unwrap());
-            let text = format!(r##"{{"base":"{base}","colors":{{"selection":"#135790ab"}}}}"##);
-            let (theme, problems) = parse_theme("custom", &text).unwrap();
-            assert!(problems.is_empty(), "{problems:?}");
-            assert_eq!(theme.palette.selection, parse_color("#135790ab").unwrap());
-            assert_eq!(theme.palette.search_current, default.search_current);
-        }
-    }
-
-    #[test]
-    fn occurrence_highlights_are_customizable_without_touching_selection_or_find() {
-        for (base, occurrence, ruler) in [
-            ("winc-day", "#2F6FED59", "#77889980"),
-            ("winc-night", "#6EA8FF66", "#8899AA59"),
-        ] {
-            let default = BuiltIn::by_id(base).unwrap().palette;
-            let text = format!(
-                r##"{{"base":"{base}","colors":{{"search":{{"occurrence":"{occurrence}","rulerOccurrence":"{ruler}"}}}}}}"##
-            );
-            let (theme, problems) = parse_theme("custom", &text).unwrap();
-            assert!(problems.is_empty(), "{problems:?}");
-            assert_eq!(theme.palette.occurrence, parse_color(occurrence).unwrap());
-            assert_eq!(theme.palette.ruler_occurrence, parse_color(ruler).unwrap());
-            assert_eq!(theme.palette.selection, default.selection);
-            assert_eq!(theme.palette.search_match, default.search_match);
-            assert_eq!(theme.palette.search_current, default.search_current);
-            let copy = theme_file("copy", theme.base, &theme.tokens, &theme.palette);
-            let (copy, problems) = parse_theme("copy", &copy).unwrap();
-            assert!(problems.is_empty(), "{problems:?}");
-            assert_eq!(copy.palette, theme.palette);
-        }
-    }
-
-    #[test]
-    fn default_occurrence_is_clearer_and_can_still_be_inherited() {
-        for base in ["winc-day", "winc-night"] {
-            let builtin = BuiltIn::by_id(base).unwrap();
-            assert!(
-                builtin.palette.occurrence.a >= 0.2,
-                "{base}: {}",
-                builtin.palette.occurrence.a
-            );
-            let (theme, problems) =
-                parse_theme("legacy", &format!(r#"{{"base":"{base}"}}"#)).unwrap();
-            assert!(problems.is_empty(), "{problems:?}");
-            assert_eq!(theme.palette.occurrence, builtin.palette.occurrence);
-            assert_eq!(
-                theme.palette.ruler_occurrence,
-                builtin.palette.ruler_occurrence
-            );
-        }
-    }
-
-    #[test]
-    fn search_overrides_preserve_alpha_when_copied() {
-        let text = r##"{"colors":{"search":{"match":"#1234","current":"#fedcba80","ruler":"#abc","resultMatch":"#ffe066"}}}"##;
-        let (theme, problems) = parse_theme("custom", text).unwrap();
-        assert!(problems.is_empty(), "{problems:?}");
-        assert_eq!(
-            theme.palette.search_match,
-            parse_color("#11223344").unwrap()
-        );
-        assert_eq!(
-            theme.palette.search_current,
-            parse_color("#FEDCBA80").unwrap()
-        );
-        assert_eq!(theme.palette.search_ruler, Color::hex(0xAABBCC));
-        assert_eq!(theme.palette.search_result, Color::hex(0xFFE066));
-        let copy = theme_file("copy", theme.base, &theme.tokens, &theme.palette);
-        let (copy, problems) = parse_theme("copy", &copy).unwrap();
-        assert!(problems.is_empty(), "{problems:?}");
-        assert_eq!(copy.palette, theme.palette);
-    }
-
-    #[test]
-    fn search_overrides_leave_missing_and_invalid_colors_at_base_values() {
-        let text = r##"{"base":"winc-night","colors":{"search":{"match":"bad","current":"#abc","other":0}}}"##;
-        let (theme, problems) = parse_theme("partial", text).unwrap();
-        assert_eq!(problems.len(), 2, "{problems:?}");
-        for path in ["colors.search.match", "colors.search.other"] {
-            assert!(problems.iter().any(|p| p.contains(path)));
-        }
-        let base = BuiltIn::by_id("winc-night").unwrap();
-        assert_eq!(theme.palette.search_match, base.palette.search_match);
-        assert_eq!(theme.palette.search_current, Color::hex(0xAABBCC));
-        assert_eq!(theme.palette.search_ruler, base.palette.search_ruler);
-    }
-
-    #[test]
-    fn legacy_themes_inherit_search_colors_and_reject_non_object_search() {
-        let themes = crate::Themes::built_in();
-        for entry in themes.list(false).iter().chain(themes.list(true)) {
-            let text = format!(r#"{{"base":"{}"}}"#, entry.id);
-            let (theme, problems) = parse_theme("legacy", &text).unwrap();
-            assert!(problems.is_empty(), "{}: {problems:?}", entry.id);
-            assert_eq!(theme.palette, *entry.palette, "{}", entry.id);
-        }
-        let (theme, problems) = parse_theme("invalid", r#"{"colors":{"search":[]}}"#).unwrap();
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(problems[0].contains("colors.search"));
-        assert_eq!(theme.palette, WINC_DAY);
     }
 
     #[test]
@@ -701,5 +713,132 @@ mod tests {
         assert_eq!(theme.palette.syntax_parameter, Color::hex(0x111111));
         assert_eq!(theme.palette.syntax_constant, Color::hex(0x555555));
         assert_eq!(theme.palette.syntax_operator, Color::hex(0x666666));
+    }
+
+    #[test]
+    fn extended_theme_overrides_roundtrip_and_fallbacks() {
+        // 未指定 terminal.cursor 时跟随 editor.caret；指定 terminal.background 且未指定 cursorText 时跟随背景色。
+        let text = r##"{
+            "base": "winc-night",
+            "colors": {
+                "find": {
+                    "match": "#FFEE88",
+                    "current": "#FF990080"
+                },
+                "terminal": {
+                    "background": "#101820",
+                    "foreground": "#E0E6ED"
+                },
+                "editor": {
+                    "caret": "#55AAFF"
+                }
+            }
+        }"##;
+        let (theme, problems) = parse_theme("extended", text).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(theme.palette.caret, Color::hex(0x55AAFF));
+        assert_eq!(theme.palette.terminal_cursor, Color::hex(0x55AAFF));
+        assert_eq!(theme.palette.terminal_bg, Color::hex(0x101820));
+        assert_eq!(theme.palette.terminal_cursor_text, Color::hex(0x101820));
+        assert_eq!(theme.palette.terminal_fg, Color::hex(0xE0E6ED));
+        assert_eq!(theme.palette.terminal_preedit, Color::hex(0xE0E6ED));
+        // 不透明查找匹配在图块叠层时降至 0.4 不透明度，半透明颜色保留原有不透明度。
+        assert!((theme.palette.search_overlay(false).a - 0.4).abs() < 1e-4);
+        assert!((theme.palette.search_overlay(true).a - (0x80 as f32 / 255.0)).abs() < 1e-4);
+
+        // 生成的模板文件不包含内部 `ui` 分组、不产生活跃字段尾随逗号，且再次解析得到完全一致的配色且无警告。
+        let file = theme_file("Extended", theme.base, &theme.tokens, &theme.palette);
+        assert!(!file.contains("\"ui\":"));
+        assert!(file.contains("\"current\": \"#FF990080\"\n"));
+        assert!(file.contains("\"foreground\": \"#E0E6ED\",\n"));
+        assert!(file.contains("\"background\": \"#101820\"\n"));
+        let (reloaded, problems) = parse_theme("extended-2", &file).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(reloaded.palette, theme.palette);
+    }
+
+    #[test]
+    fn legacy_search_group_maps_to_find_and_editor_overrides() {
+        let text = r##"{
+            "base": "winc-night",
+            "colors": {
+                "search": {
+                    "match": "#11223344",
+                    "current": "#fedcba80",
+                    "ruler": "#aabbcc",
+                    "resultMatch": "#ffe066",
+                    "occurrence": "#12345678",
+                    "rulerOccurrence": "#55667788"
+                }
+            }
+        }"##;
+        let (theme, problems) = parse_theme("legacy-search", text).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(
+            theme.palette.search_match,
+            parse_color("#11223344").unwrap()
+        );
+        assert_eq!(
+            theme.palette.search_current,
+            parse_color("#FEDCBA80").unwrap()
+        );
+        assert_eq!(theme.palette.search_ruler, Color::hex(0xAABBCC));
+        assert_eq!(theme.palette.search_result, Color::hex(0xFFE066));
+        assert_eq!(theme.palette.occurrence, parse_color("#12345678").unwrap());
+        assert_eq!(
+            theme.palette.ruler_occurrence,
+            parse_color("#55667788").unwrap()
+        );
+        let default = BuiltIn::by_id("winc-night").unwrap().palette;
+        assert_eq!(theme.palette.selection, default.selection);
+
+        // 复制后的主题文件按新分组写回，仍然得到完全一致的配色。
+        let file = theme_file("copy", theme.base, &theme.tokens, &theme.palette);
+        assert!(file.contains("\"find\":"));
+        assert!(!file.contains("\"search\":"));
+        let (reloaded, problems) = parse_theme("copy", &file).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(reloaded.palette, theme.palette);
+    }
+
+    #[test]
+    fn log_search_result_and_ruler_occurrence_colors_use_new_groups() {
+        for (base, result, ruler) in [
+            ("winc-day", "#FFE066C7", "#77889980"),
+            ("winc-night", "#D7A52866", "#8899AA59"),
+        ] {
+            let default = BuiltIn::by_id(base).unwrap().palette;
+            let text = format!(
+                r##"{{"base":"{base}","colors":{{"find":{{"resultMatch":"{result}"}},"editor":{{"rulerOccurrence":"{ruler}","occurrence":"#12345678"}}}}}}"##
+            );
+            let (theme, problems) = parse_theme("custom", &text).unwrap();
+            assert!(problems.is_empty(), "{problems:?}");
+            assert_eq!(theme.palette.search_result, parse_color(result).unwrap());
+            assert_eq!(theme.palette.ruler_occurrence, parse_color(ruler).unwrap());
+            assert_eq!(theme.palette.occurrence, parse_color("#12345678").unwrap());
+            assert_eq!(theme.palette.selection, default.selection);
+            assert_eq!(theme.palette.search_match, default.search_match);
+            assert_eq!(theme.palette.search_current, default.search_current);
+        }
+    }
+
+    #[test]
+    fn default_occurrence_is_clearer_and_can_still_be_inherited() {
+        for base in ["winc-day", "winc-night"] {
+            let builtin = BuiltIn::by_id(base).unwrap();
+            assert!(
+                builtin.palette.occurrence.a >= 0.2,
+                "{base}: {}",
+                builtin.palette.occurrence.a
+            );
+            let (theme, problems) =
+                parse_theme("legacy", &format!(r#"{{"base":"{base}"}}"#)).unwrap();
+            assert!(problems.is_empty(), "{problems:?}");
+            assert_eq!(theme.palette.occurrence, builtin.palette.occurrence);
+            assert_eq!(
+                theme.palette.ruler_occurrence,
+                builtin.palette.ruler_occurrence
+            );
+        }
     }
 }

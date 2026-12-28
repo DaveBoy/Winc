@@ -163,6 +163,38 @@ impl App {
         }
     }
 
+    /// 说明插件没有装好的原因 `errors`。独立设置窗口不绘制通知，改用提示框，此时返回 `true`：
+    /// 其余插件等提示框关闭后再继续，否则它们的确认框会因已有提示框而无法显示。
+    /// `more` 表示调用方在关闭提示框后还有排入队列的插件要继续处理。
+    pub(in crate::app) fn plugin_install_failed(
+        &mut self,
+        errors: Vec<String>,
+        more: bool,
+    ) -> bool {
+        if errors.is_empty() {
+            return false;
+        }
+        if !self.is_settings_window() {
+            for error in errors {
+                self.notify(NoticeKind::Error, error);
+            }
+            return false;
+        }
+        let waiting = matches!(
+            self.plugin_update_current(),
+            Some((_, Step::Ready | Step::Confirming))
+        );
+        let advance = !waiting && (more || self.plugin_update_all_running());
+        self.show_in_app_alert(
+            &errors.join("\n"),
+            "",
+            vec![AlertButton::cancel(t!("common-close"))],
+            None,
+            false,
+            move |_, _| advance.then_some(UserEvent::PluginUpdateNext),
+        )
+    }
+
     fn set_plugin_update_step(&mut self, id: &str, from: &[Step], to: Step) -> bool {
         let Some(plugins) = &mut self.plugins else {
             return false;

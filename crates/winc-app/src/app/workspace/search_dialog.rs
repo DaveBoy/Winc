@@ -183,6 +183,8 @@ pub struct SearchDialog {
     pub(crate) form_error: Option<String>,
     /// 范围是「当前文件」时搜索的文档（未命名文档也支持）。
     pub(crate) file_doc: Option<DocumentId>,
+    /// 上次搜索之后，结果中的文件在磁盘上有变化：结果已过时，再次提交时重新搜索。
+    pub(super) outdated: bool,
     pub(crate) engine: ProjectSearch,
     /// 最近查询的独立列表，旧轮次由 `queries` 冻结保存。
     current_places: Option<Places>,
@@ -513,6 +515,13 @@ impl App {
         self.request_redraw();
     }
 
+    /// 文档 `id` 保存完成时，若结果中有它的文件则记下结果已过时，不必依赖后台目录监视。
+    pub(in crate::app) fn search_dialog_file_saved(&mut self, id: DocumentId) {
+        let path = (self.editor.document(id)).and_then(|doc| doc.path.as_deref());
+        let d = &mut self.search_dialog;
+        d.outdated |= path.is_some_and(|path| d.engine.results.iter().any(|f| f.path == path));
+    }
+
     /// 相对路径以项目根目录为基准；无工作区时相对当前进程目录。
     fn search_directory(&self) -> Option<PathBuf> {
         let text = self.search_dialog.directory.text().trim().trim_matches('"');
@@ -567,6 +576,7 @@ impl App {
             return Err(t!("workspace-search-empty").to_owned());
         }
         ProjectSearch::validate_query(&query)?;
+        self.search_dialog.outdated = false;
         let scope = self.search_dialog.scope;
         let proxy = self.link.proxy.clone();
         let wake = move || {

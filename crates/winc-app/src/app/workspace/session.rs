@@ -38,7 +38,7 @@ pub enum StartAction {
     /// 「首次设置」：弹出当前外观的「主题」菜单。
     Theme,
     /// 「首次设置」：开启或关闭一个可选模块。
-    Module(winc_keymap::Module),
+    Module(Setting),
     /// 「首次设置」第一页底部的「继续」：进入快捷键一页。
     SetupNext,
     /// 「首次设置」快捷键一页底部的「返回」。
@@ -326,6 +326,7 @@ impl App {
             return;
         }
 
+        self.panels.tree.scans = Default::default();
         self.code_watch_host();
         self.apply_compact_folders();
         self.apply_tree_sort_order();
@@ -511,6 +512,7 @@ impl App {
             });
         }
         self.editor.workspace = None;
+        self.panels.tree.scans = Default::default();
         self.prune_config_problems();
         self.code_watch_host();
         self.disk.restoring = None;
@@ -533,8 +535,6 @@ impl App {
     fn reset_folder_views(&mut self) {
         self.sync_terminal_labels();
         self.discard_debugging();
-        // 等文件树读好后要做的事（选中某一行等）属于旧目录。
-        self.panels.tree.scans.forget_follow_ups();
         // 输入框和浮层中保存的行号、路径属于旧目录，在新目录中无效。
         self.panels.name_input = None;
         self.bars.goto_input = None;
@@ -694,12 +694,13 @@ impl App {
     /// 退出时记下没有打开目录的窗口中的标签，下次启动时恢复（见 `State::standalone`）；打开了
     /// 目录或没有可记的标签时返回 `None`。
     ///
-    /// 远端主机上的文件不记：启动时恢复它们要先连上主机。
-    pub(crate) fn standalone_session(&self) -> Option<Session> {
+    /// 远端主机上的文件不记：启动时恢复它们要先连上主机。`check` 的含义见
+    /// [`Self::record_session`]。
+    pub(crate) fn standalone_session(&self, check: bool) -> Option<Session> {
         if self.session_key().is_some() {
             return None;
         }
-        let tabs = self.session_tabs(false);
+        let tabs = self.session_tabs(false, check);
         (!tabs.tabs.is_empty()).then(|| Session {
             tabs: tabs.tabs,
             active: tabs.active,
@@ -712,11 +713,12 @@ impl App {
 
     /// 返回记入现场的标签（见 [`Self::session_tab`]）、当前标签在其中的位置、各文档对应的
     /// 位置、标签上手动选过的语言和编码，以及其中的文件页面标签。`remote` 为假时不含远端主机上
-    /// 的文件。
-    fn session_tabs(&self, remote: bool) -> SessionTabs {
+    /// 的文件，`check` 为假时不核对文件是否还在磁盘上。
+    fn session_tabs(&self, remote: bool, check: bool) -> SessionTabs {
         let mut out = SessionTabs::default();
         for (i, doc) in self.editor.documents.iter().enumerate() {
-            let Some(tab) = self.session_tab(doc) else {
+            let exists = |path: &Path| !check || winc_backend::fs::is_file(path);
+            let Some(tab) = self.session_tab_with(doc, exists) else {
                 continue;
             };
             if let winc_config::Tab::File(path) = &tab {
@@ -749,6 +751,13 @@ impl App {
     /// 现场的内容包括：有路径且仍在磁盘上的标签、有备份的未保存内容、书签、折叠的块、大纲里
     /// 收起的符号，以及当前标签。
     pub(in crate::app) fn remember_session(&mut self) {
+        self.record_session(true);
+    }
+
+    /// 同 [`Self::remember_session`]。`check` 为假时用于运行期间的反复记录：不访问磁盘，标签的文件
+    /// 是否还在由恢复时判断，最近打开的文件留到以后写入，已有的现场留在列表中原来的位置，因此
+    /// 内容不变时状态文件也不变。
+    pub(crate) fn record_session(&mut self, check: bool) {
         // 上次的标签还没有恢复：这时记下的现场是空的，会盖掉要恢复的那一份。
         if self.restoring_tabs() {
             return;
@@ -763,7 +772,10 @@ impl App {
             self.forget_preview_tab(self.editor.documents[index].id);
             self.queue_recent_file(index);
         }
-        let files = self.take_recent_files();
+        let files = match check {
+            true => self.take_recent_files(),
+            false => Vec::new(),
+        };
         let Some(folder) = self.session_key() else {
             if !places.is_empty() || !files.is_empty() {
                 self.update_state(move |state| {
@@ -781,7 +793,7 @@ impl App {
             languages,
             encodings,
             pages: page_tabs,
-        } = self.session_tabs(true);
+        } = self.session_tabs(true, check);
         let panes = self.session_panes(&slots);
 
         let terminal = self.terminal_session_with_tabs(&slots);
@@ -853,7 +865,7 @@ impl App {
             // 文件时不再是组名。
             let grouped = project.is_none() && !folders.is_empty();
             let name = previous.and_then(|s| s.name.clone()).filter(|_| grouped);
-            state.set_session(Session {
+            let session = Session {
                 folder,
                 tabs,
                 active,
@@ -884,7 +896,12 @@ impl App {
                 page_tabs,
                 lsp_origins,
                 recent_files,
-            });
+            };
+            let mut saved = state.sessions.iter_mut();
+            match saved.find(|saved| !check && saved.folder == session.folder) {
+                Some(saved) => *saved = session,
+                None => state.set_session(session),
+            }
         });
     }
 
@@ -947,6 +964,8 @@ impl App {
             result.is_ok().then_some(ticket)
         };
         let Some(proxy) = self.link.proxy.clone() else {
+            // 没有事件循环时统一回调类型，避免为每种修改生成一份同步读写逻辑。
+            let change: Box<dyn FnOnce(&mut State)> = Box::new(change);
             let (state, result) = State::update(&path, &self.state, change);
             if let Some(ticket) = persisted(&result) {
                 self.observe_lsp_state(ticket, &state.lsp);
@@ -1024,7 +1043,7 @@ impl App {
             .is_some_and(|path| state.recent_alias(path) != self.state.recent_alias(path));
         let recent_changed = alias_changed || state.recent_display_changed(&self.state);
         let system_changed = system_recents_changed(&self.state, &state);
-        let plugins_changed = self.plugins_enabled() && self.state.plugin_approvals_changed(&state);
+        let plugins_changed = self.plugins_wanted() && self.state.plugin_approvals_changed(&state);
         let changelists_changed = self.state.changelists != state.changelists;
         self.adopt_state(state);
         if changelists_changed {
@@ -1145,17 +1164,7 @@ impl App {
             StartAction::Command(action) => {
                 self.run_action(action);
             }
-            StartAction::Module(module) => {
-                use winc_keymap::Module;
-                self.settings_toggle(match module {
-                    Module::Git => Setting::GitModule,
-                    Module::Terminal => Setting::TerminalModule,
-                    Module::Remote => Setting::RemoteModule,
-                    Module::Lsp => Setting::LspModule,
-                    Module::Plugins => Setting::PluginsModule,
-                    Module::Debug => Setting::DebugModule,
-                });
-            }
+            StartAction::Module(setting) => self.settings_toggle(setting),
             StartAction::Recent(index) => {
                 let Some(folder) = self.state.recent.get(index).cloned() else {
                     return;

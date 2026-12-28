@@ -116,6 +116,7 @@ impl App {
         self.format.running.push(Running {
             id,
             task: Task::Format,
+            organize: false,
             source: RunningSource::Large {
                 revision,
                 line_ending,
@@ -128,6 +129,7 @@ impl App {
             shown: false,
             cancel: cancel.clone(),
             call: None,
+            lsp: None,
         });
         let sender = self.format.sender.clone();
         let proxy = self.link.proxy.clone();

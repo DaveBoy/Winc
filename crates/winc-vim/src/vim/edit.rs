@@ -109,7 +109,10 @@ impl Vim {
         for _ in 0..count {
             match text::next_in_line(text, end) {
                 Some(next) => end = next,
-                None => return,
+                None => {
+                    self.failed = true;
+                    return;
+                }
             }
         }
         let (inserted, after) = if with == '\r' {
@@ -160,6 +163,7 @@ impl Vim {
             }
         }
         if end == cursor {
+            self.failed = true;
             return;
         }
         let old = text.substring(cursor, end);
@@ -201,6 +205,8 @@ impl Vim {
         if count > available && (count <= 2 || available < 2) {
             if count > 2 {
                 self.settle(host, text.line_start(line));
+            } else {
+                self.failed = true;
             }
             return;
         }
@@ -445,31 +451,12 @@ impl Vim {
 /// 把 `text` 中换行符之外的每个字素替换为 `with`。
 fn replaced(text: &str, with: char) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(c) = rest.chars().next() {
-        if c == '\n' || c == '\r' {
-            out.push(c);
-            rest = &rest[c.len_utf8()..];
-            continue;
-        }
-        out.push(with);
-        rest = &rest[c.len_utf8()..];
-        // 组合字符与前一个字符合为一个字素，一并替换。
-        while let Some(next) = rest.chars().next() {
-            if !is_combining(next) {
-                break;
-            }
-            rest = &rest[next.len_utf8()..];
+    for grapheme in winc_core::movement::graphemes(text) {
+        if matches!(grapheme, "\n" | "\r" | "\r\n") {
+            out.push_str(grapheme);
+        } else {
+            out.push(with);
         }
     }
     out
-}
-
-/// 是否为组合用字符（常见的组合附加符号区块、变体选择符与零宽连接符）。
-fn is_combining(c: char) -> bool {
-    matches!(
-        u32::from(c),
-        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE00..=0xFE0F
-            | 0xFE20..=0xFE2F | 0x200D
-    )
 }

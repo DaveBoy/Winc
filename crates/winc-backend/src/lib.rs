@@ -6,7 +6,6 @@
 //!
 //! 文件操作在 [`fs`] 中，上层代码经它访问文件，不直接调用 `std::fs`。
 
-#[cfg(any(windows, test))]
 mod escape;
 pub mod fs;
 pub mod host_path;
@@ -20,7 +19,7 @@ mod target;
 pub mod testing;
 
 pub use path::{
-    Location, carry_name, display, ensure_local, is_remote, join, locate, names_host, native_lossy,
-    relative_lossy, resolve, virtual_path,
+    Location, carry_name, display, ensure_local, host_text, is_remote, join, locate, names_host,
+    native_lossy, relative_lossy, resolve, virtual_path,
 };
 pub use target::Target;
